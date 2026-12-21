@@ -1,12 +1,15 @@
 /**
- * 坐姿體前屈 Type A–H 即時判定主控程式
+ * 坐姿體前屈 Type A–H 即時判定主控程式（v2）
  * - 100% 手機本機端推論（MediaPipe Pose Landmarker + Segmentation Mask）
- * - 支援即時鏡頭（前後鏡頭切換）、相簿圖片匯入、定格手動微調、PNG 報告匯出與 A–H 圖鑑
+ * - 修正未偵測到人體時殘留舊結果 Bug，並加入雙腿水平防呆
+ * - 新增「⟳ 旋轉 90°」與「✏️ 手動標點」模式（連黑白線稿插畫也能實測）
+ * - 支援 iOS/Android 橫向雙欄操作、原生分享存相簿與離線 Service Worker
  */
 
 import { TYPE_ORDER, TYPES_DATA } from './types-data.js';
 import { extractDorsalContour, buildFallbackControlPoints } from './contour.js';
 import {
+  CALF_TIGHT_THRESHOLD_DEG,
   selectProfileSide,
   extractBiomechanicalMetrics,
   classifySitAndReach,
@@ -24,7 +27,8 @@ const MEDIAPIPE_VISION_CDN =
 const POSE_MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
 
-// DOM 元素
+const MAX_MISSED_LIVE_FRAMES = 12;
+
 const els = {
   tabs: document.querySelectorAll('[data-tab]'),
   panels: document.querySelectorAll('[data-panel]'),
@@ -43,6 +47,8 @@ const els = {
   btnFlipCam: document.getElementById('btnFlipCam'),
   btnFreeze: document.getElementById('btnFreeze'),
   btnResumeLive: document.getElementById('btnResumeLive'),
+  btnRotatePhoto: document.getElementById('btnRotatePhoto'),
+  btnManualMode: document.getElementById('btnManualMode'),
   btnResetPoints: document.getElementById('btnResetPoints'),
   btnExportPng: document.getElementById('btnExportPng'),
   btnToggleGuide: document.getElementById('btnToggleGuide'),
@@ -68,17 +74,17 @@ const els = {
 
 const ctx = els.canvas.getContext('2d');
 
-// 系統狀態
 const appState = {
   landmarker: null,
   runningMode: 'VIDEO',
   isModelLoading: false,
   stream: null,
-  facingMode: 'environment', // 預設後置鏡頭
+  facingMode: 'environment',
   mode: 'idle', // 'idle' | 'live' | 'frozen'
   showGuide: true,
   rafId: null,
   lastVideoTime: -1,
+  missedLiveFrames: 0,
   smoother: new TemporalSmoother({ alpha: 0.34, minStableFrames: 5 }),
   // 定格快照與互動狀態
   frozenImageCanvas: null,
@@ -87,25 +93,33 @@ const appState = {
   currentControlPoints: null,
   autoControlPoints: null,
   autoJoints: null,
+  manualAllJoints: false,
   currentResult: null,
   activeHandleKey: null,
   aspectRatio: 16 / 9,
 };
 
-// ============================
-// 初始化與分頁切換
-// ============================
 function init() {
   renderAtlas();
   bindEvents();
   checkSecureContextHint();
+  registerOfflineServiceWorker();
   setEngineStatus('idle', 'AI 引擎待命中（啟動鏡頭或匯入照片時自動載入）');
+  updateControlButtons();
+}
+
+function registerOfflineServiceWorker() {
+  if ('serviceWorker' in navigator && window.isSecureContext) {
+    navigator.serviceWorker.register('./sw.js').catch(() => {
+      // 非阻斷式離線增強，註冊失敗不影響主功能
+    });
+  }
 }
 
 function checkSecureContextHint() {
   if (!window.isSecureContext && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') {
     showError(
-      '偵測到目前為非 HTTPS 連線。手機瀏覽器強制要求 HTTPS（例如 GitHub Pages）才允許開啟鏡頭；您仍可先使用「匯入相簿照片」功能。'
+      '偵測到目前為非 HTTPS 連線。手機瀏覽器強制要求 HTTPS（例如 GitHub Pages）才允許開啟鏡頭；您仍可先使用「匯入照片」功能。'
     );
   }
 }
@@ -136,17 +150,18 @@ function bindEvents() {
 
   els.btnFreeze.addEventListener('click', () => freezeCurrentFrame());
   els.btnResumeLive.addEventListener('click', () => resumeLiveCamera());
+  els.btnRotatePhoto.addEventListener('click', () => rotateFrozenImage90());
+  els.btnManualMode.addEventListener('click', () => toggleManualPlacementMode());
   els.btnResetPoints.addEventListener('click', () => resetManualPoints());
-  els.btnExportPng.addEventListener('click', () => {
-    if (appState.currentResult) {
-      // 匯出前重繪乾淨畫面（不含拖曳高亮環）
-      renderFrozenCanvas(false);
-      exportReportPng({
-        sourceCanvas: els.canvas,
-        result: appState.currentResult,
-      });
-      renderFrozenCanvas(true);
-    }
+  els.btnExportPng.addEventListener('click', async () => {
+    if (!appState.currentResult) return;
+    const wasFrozen = appState.mode === 'frozen';
+    if (wasFrozen) renderFrozenCanvas(false);
+    await exportReportPng({
+      sourceCanvas: els.canvas,
+      result: appState.currentResult,
+    });
+    if (wasFrozen) renderFrozenCanvas(true);
   });
 
   els.btnToggleGuide.addEventListener('click', () => {
@@ -163,7 +178,6 @@ function bindEvents() {
     }
   });
 
-  // Canvas 觸控／滑鼠微調事件
   els.canvas.addEventListener('pointerdown', onCanvasPointerDown);
   els.canvas.addEventListener('pointermove', onCanvasPointerMove);
   els.canvas.addEventListener('pointerup', onCanvasPointerUp);
@@ -171,7 +185,7 @@ function bindEvents() {
 }
 
 // ============================
-// MediaPipe 模型載入（含 GPU → CPU 自動降級防呆）
+// MediaPipe 模型載入（GPU → CPU 自動降級）
 // ============================
 async function ensureLandmarker(requiredMode = 'VIDEO') {
   if (appState.landmarker) {
@@ -230,7 +244,7 @@ async function ensureLandmarker(requiredMode = 'VIDEO') {
 }
 
 // ============================
-// 相機串流控制與防呆
+// 相機串流控制
 // ============================
 async function startCamera() {
   hideError();
@@ -268,8 +282,11 @@ async function startCamera() {
     appState.aspectRatio = vw / vh;
 
     appState.mode = 'live';
+    appState.manualAllJoints = false;
+    appState.missedLiveFrames = 0;
     appState.smoother.reset();
     appState.lastVideoTime = -1;
+    clearDetectionState();
     updateControlButtons();
     els.stagePlaceholder.classList.add('hidden');
     els.refineTip.classList.add('hidden');
@@ -280,7 +297,7 @@ async function startCamera() {
     if (err.name === 'NotAllowedError') {
       msg = '您拒絕了相機權限。請至瀏覽器網址列或手機系統設定允許此網站存取攝影機後重試。';
     } else if (err.name === 'NotFoundError') {
-      msg = '找不到可用的攝影機裝置，請改用「匯入相簿照片」功能。';
+      msg = '找不到可用的攝影機裝置，請改用「匯入照片」功能。';
     } else if (err.name === 'NotReadableError') {
       msg = '攝影機目前正被其他 App 佔用，請關閉後再試。';
     }
@@ -301,13 +318,23 @@ function stopCameraStreamOnly() {
   els.video.srcObject = null;
 }
 
+function clearDetectionState() {
+  appState.currentProfile = null;
+  appState.currentContourPoints = null;
+  appState.currentControlPoints = null;
+  appState.currentResult = null;
+  appState.smoother.reset();
+  renderResultDashboard(null);
+  els.facingBadge.classList.add('hidden');
+}
+
 function stopCamera() {
   stopCameraStreamOnly();
   appState.mode = 'idle';
-  appState.smoother.reset();
+  appState.manualAllJoints = false;
+  clearDetectionState();
   ctx.clearRect(0, 0, els.canvas.width, els.canvas.height);
   els.stagePlaceholder.classList.remove('hidden');
-  els.facingBadge.classList.add('hidden');
   els.refineTip.classList.add('hidden');
   renderWarnings([]);
   updateControlButtons();
@@ -328,7 +355,6 @@ function loopVideoInference() {
         appState.aspectRatio = vw / vh;
       }
 
-      // 繪製即時影像（前置自拍鏡頭水平鏡像顯示較自然，後置鏡頭維持真實方向）
       const isMirror = appState.facingMode === 'user';
       ctx.save();
       if (isMirror) {
@@ -354,7 +380,7 @@ function loopVideoInference() {
 }
 
 // ============================
-// 相簿照片匯入分析
+// 相簿照片匯入與旋轉 90°
 // ============================
 async function handleUploadedPhoto(file) {
   hideError();
@@ -376,7 +402,6 @@ async function handleUploadedPhoto(file) {
   img.onload = () => {
     URL.revokeObjectURL(objectUrl);
 
-    // 限制最大邊長 1280px 以保護手機記憶體與流暢度
     const maxDim = 1280;
     const scale = Math.min(1, maxDim / Math.max(img.naturalWidth, img.naturalHeight));
     const w = Math.max(1, Math.round(img.naturalWidth * scale));
@@ -387,25 +412,7 @@ async function handleUploadedPhoto(file) {
     off.height = h;
     off.getContext('2d').drawImage(img, 0, 0, w, h);
 
-    els.canvas.width = w;
-    els.canvas.height = h;
-    appState.aspectRatio = w / h;
-    appState.frozenImageCanvas = off;
-    appState.mode = 'frozen';
-    appState.smoother.reset();
-    els.stagePlaceholder.classList.add('hidden');
-
-    let mpResult = null;
-    try {
-      mpResult = appState.landmarker.detect(off);
-    } catch (err) {
-      showError(`圖片分析發生錯誤：${err?.message || '無法偵測人體姿勢'}`);
-      return;
-    }
-
-    ctx.drawImage(off, 0, 0, w, h);
-    processMediaPipeOutput(mpResult, false, true);
-    updateControlButtons();
+    analyzeStaticCanvas(off);
   };
   img.onerror = () => {
     URL.revokeObjectURL(objectUrl);
@@ -414,8 +421,63 @@ async function handleUploadedPhoto(file) {
   img.src = objectUrl;
 }
 
+async function analyzeStaticCanvas(offscreenCanvas) {
+  hideError();
+  const w = offscreenCanvas.width;
+  const h = offscreenCanvas.height;
+
+  els.canvas.width = w;
+  els.canvas.height = h;
+  appState.aspectRatio = w / h;
+  appState.frozenImageCanvas = offscreenCanvas;
+  appState.mode = 'frozen';
+  appState.manualAllJoints = false;
+  appState.autoControlPoints = null;
+  appState.autoJoints = null;
+  clearDetectionState();
+  els.stagePlaceholder.classList.add('hidden');
+
+  ctx.clearRect(0, 0, w, h);
+  ctx.drawImage(offscreenCanvas, 0, 0, w, h);
+
+  try {
+    await ensureLandmarker('IMAGE');
+  } catch {
+    updateControlButtons();
+    return;
+  }
+
+  let mpResult = null;
+  try {
+    mpResult = appState.landmarker.detect(offscreenCanvas);
+  } catch (err) {
+    showError(`圖片分析發生錯誤：${err?.message || '無法偵測人體姿勢'}`);
+    updateControlButtons();
+    return;
+  }
+
+  processMediaPipeOutput(mpResult, false, true);
+  updateControlButtons();
+}
+
+/**
+ * 一鍵順時針旋轉定格／匯入照片 90° 並重新分析
+ */
+async function rotateFrozenImage90() {
+  if (appState.mode !== 'frozen' || !appState.frozenImageCanvas) return;
+  const src = appState.frozenImageCanvas;
+  const rotated = document.createElement('canvas');
+  rotated.width = src.height;
+  rotated.height = src.width;
+  const rctx = rotated.getContext('2d');
+  rctx.translate(rotated.width / 2, rotated.height / 2);
+  rctx.rotate(Math.PI / 2);
+  rctx.drawImage(src, -src.width / 2, -src.height / 2);
+  await analyzeStaticCanvas(rotated);
+}
+
 // ============================
-// 處理 MediaPipe 輸出（骨架 + 背部輪廓 + 分類）
+// 處理 MediaPipe 輸出
 // ============================
 function processMediaPipeOutput(mpResult, isMirrored, isStaticPhoto) {
   const landmarksRaw = mpResult?.landmarks?.[0];
@@ -423,30 +485,34 @@ function processMediaPipeOutput(mpResult, isMirrored, isStaticPhoto) {
 
   try {
     if (!landmarksRaw || landmarksRaw.length < 33) {
-      appState.currentProfile = null;
-      appState.currentContourPoints = null;
-      appState.currentControlPoints = null;
+      appState.missedLiveFrames++;
+      // 修正舊版殘留 Bug：靜態照片立即清除，即時模式超過 12 幀（約 0.4 秒）立即清除舊結果
+      if (isStaticPhoto || appState.missedLiveFrames >= MAX_MISSED_LIVE_FRAMES) {
+        clearDetectionState();
+      }
       if (isStaticPhoto) {
-        appState.currentResult = null;
-        renderResultDashboard(null);
-        showError('照片中未偵測到完整側面坐姿受測者，請確認受測者全身側面清晰入鏡。');
+        els.refineTip.classList.add('hidden');
+        showError(
+          'AI 未能自動偵測到真人側面姿勢（若照片轉了 90° 請按「⟳ 旋轉 90°」；若為課本插畫線稿，請點「✏️ 手動標點」直接標記關鍵點驗證）。'
+        );
       }
       drawAnalysisOverlay(ctx, els.canvas.width, els.canvas.height, {
         joints: null,
-        showGuide: appState.showGuide,
+        showGuide: appState.showGuide && !isStaticPhoto,
       });
       renderWarnings([
         {
           code: 'NO_PERSON',
           severity: 'info',
-          message: '請讓受測者採「純側面 90° 長坐姿前屈」完整入鏡',
+          message: '請讓受測者採「純側面 90° 長坐姿前屈（雙腿水平）」完整入鏡',
         },
       ]);
-      els.facingBadge.classList.add('hidden');
+      updateControlButtons();
       return;
     }
 
-    // 若前置自拍鏡像顯示，將關鍵點 X 座標同步翻轉對齊畫布
+    appState.missedLiveFrames = 0;
+
     const landmarks = isMirrored
       ? landmarksRaw.map((lm) => ({ ...lm, x: 1 - lm.x }))
       : landmarksRaw;
@@ -454,14 +520,12 @@ function processMediaPipeOutput(mpResult, isMirrored, isStaticPhoto) {
     const profile = selectProfileSide(landmarks);
     if (!profile) return;
 
-    // 擷取背部外輪廓（人物遮罩）
     let contour = null;
     if (maskObj) {
       const rawMask = maskObj.getAsFloat32Array();
       const mw = maskObj.width;
       const mh = maskObj.height;
 
-      // 若畫布已鏡像，遮罩也做水平翻轉對齊
       let alignedMask = rawMask;
       if (isMirrored) {
         alignedMask = new Float32Array(rawMask.length);
@@ -498,11 +562,36 @@ function processMediaPipeOutput(mpResult, isMirrored, isStaticPhoto) {
       facingDir: profile.facingDir,
       spineControlPoints: contour ? contour.controlPoints : null,
       aspectRatio: appState.aspectRatio,
+      isManualPoints: false,
     });
 
     if (!metrics) return;
 
-    // 補入畫面邊界與可見度防呆警告
+    // 姿勢有效性防呆（例如雙腿垂直／照片轉 90° 時不輸出誤導性的 Type 分類）
+    if (!metrics.postureValid) {
+      appState.currentProfile = profile;
+      appState.currentContourPoints = null;
+      appState.currentControlPoints = clonePoints(controlPoints);
+      appState.currentResult = null;
+      appState.smoother.reset();
+      if (isStaticPhoto) {
+        appState.autoControlPoints = clonePoints(controlPoints);
+        appState.autoJoints = cloneJoints(profile.joints);
+      }
+      drawAnalysisOverlay(ctx, els.canvas.width, els.canvas.height, {
+        joints: profile.joints,
+        contourPoints: null,
+        controlPoints: appState.currentControlPoints,
+        result: null,
+        interactive: false,
+        showGuide: appState.showGuide && !isStaticPhoto,
+      });
+      renderWarnings(metrics.warnings);
+      renderResultDashboard(null);
+      updateControlButtons();
+      return;
+    }
+
     if (profile.outOfFrame) {
       metrics.warnings.unshift({
         code: 'OUT_OF_FRAME',
@@ -532,7 +621,6 @@ function processMediaPipeOutput(mpResult, isMirrored, isStaticPhoto) {
       els.refineTip.classList.remove('hidden');
     }
 
-    // 顯示面向標籤
     els.facingBadge.textContent = profile.facingDir >= 0 ? '偵測面向：朝右 →' : '偵測面向：← 朝左';
     els.facingBadge.classList.remove('hidden');
 
@@ -542,13 +630,14 @@ function processMediaPipeOutput(mpResult, isMirrored, isStaticPhoto) {
       controlPoints: appState.currentControlPoints,
       result,
       interactive: isStaticPhoto,
+      manualAllJoints: false,
       showGuide: appState.showGuide && !isStaticPhoto,
     });
 
     renderWarnings(metrics.warnings);
     renderResultDashboard(result);
+    updateControlButtons();
   } finally {
-    // 務必釋放 MediaPipe 遮罩底層記憶體，避免手機瀏覽器 OOM
     if (maskObj && typeof maskObj.close === 'function') {
       maskObj.close();
     }
@@ -556,12 +645,11 @@ function processMediaPipeOutput(mpResult, isMirrored, isStaticPhoto) {
 }
 
 // ============================
-// 定格分析與觸控微調
+// 定格分析、純手動標點與觸控拖曳
 // ============================
 function freezeCurrentFrame() {
   if (appState.mode !== 'live' || !appState.stream) return;
 
-  // 擷取純淨畫面（不含疊加層）作為定格底圖
   const vw = els.video.videoWidth || els.canvas.width;
   const vh = els.video.videoHeight || els.canvas.height;
   const off = document.createElement('canvas');
@@ -581,19 +669,68 @@ function freezeCurrentFrame() {
     appState.rafId = null;
   }
 
-  if (appState.currentControlPoints) {
+  if (appState.currentProfile && appState.currentControlPoints) {
     appState.autoControlPoints = clonePoints(appState.currentControlPoints);
-  }
-  if (appState.currentProfile?.joints) {
     appState.autoJoints = cloneJoints(appState.currentProfile.joints);
+    els.refineTip.classList.remove('hidden');
+  } else {
+    // 若當下沒偵測到人體，絕不殘留舊結果，並引導旋轉或手動標點
+    clearDetectionState();
+    els.refineTip.classList.add('hidden');
+    showError('定格瞬間未偵測到完整側面受測者；可按「▶ 恢復即時」重新對準，或按「✏️ 手動標點」手動標記。');
   }
 
-  els.refineTip.classList.remove('hidden');
   renderFrozenCanvas(true);
   updateControlButtons();
 }
 
+/**
+ * 切換「完整手動標點模式」：
+ * - 若 AI 未偵測到線稿或照片，放上一組乾淨預設坐姿關鍵點，讓使用者直接拖到圖上對應位置
+ * - 若已有 AI 偵測，展開所有關節（肩/髖/膝/踝/足跟/腳尖/指尖 + 背部 4 點）皆可微調
+ */
+function toggleManualPlacementMode() {
+  if (appState.mode !== 'frozen' || !appState.frozenImageCanvas) return;
+  hideError();
+
+  if (!appState.currentProfile || !appState.currentControlPoints) {
+    // 預設一組面向右的標準坐姿骨架與背部 4 點
+    const defaultJoints = {
+      shoulder: { x: 0.42, y: 0.44, visibility: 1 },
+      elbow: { x: 0.56, y: 0.54, visibility: 1 },
+      wrist: { x: 0.70, y: 0.64, visibility: 1 },
+      index: { x: 0.76, y: 0.66, visibility: 1 },
+      hip: { x: 0.28, y: 0.76, visibility: 1 },
+      knee: { x: 0.54, y: 0.76, visibility: 1 },
+      ankle: { x: 0.78, y: 0.76, visibility: 1 },
+      heel: { x: 0.80, y: 0.80, visibility: 1 },
+      footIndex: { x: 0.81, y: 0.62, visibility: 1 },
+    };
+    appState.currentProfile = {
+      side: 'manual',
+      facingDir: 1,
+      joints: defaultJoints,
+      minVisibility: 1,
+      outOfFrame: false,
+    };
+    appState.currentControlPoints = {
+      sacrum: { x: 0.22, y: 0.74 },
+      lumbar: { x: 0.21, y: 0.58 },
+      thoracic: { x: 0.27, y: 0.44 },
+      cervical: { x: 0.39, y: 0.38 },
+    };
+    appState.manualAllJoints = true;
+  } else {
+    appState.manualAllJoints = !appState.manualAllJoints;
+  }
+
+  els.refineTip.classList.remove('hidden');
+  recomputeFromManualPoints();
+  updateControlButtons();
+}
+
 async function resumeLiveCamera() {
+  hideError();
   if (appState.stream) {
     try {
       await ensureLandmarker('VIDEO');
@@ -601,6 +738,8 @@ async function resumeLiveCamera() {
       return;
     }
     appState.mode = 'live';
+    appState.manualAllJoints = false;
+    appState.missedLiveFrames = 0;
     appState.smoother.reset();
     appState.lastVideoTime = -1;
     els.refineTip.classList.add('hidden');
@@ -615,7 +754,9 @@ function resetManualPoints() {
   if (!appState.autoControlPoints || !appState.autoJoints || !appState.currentProfile) return;
   appState.currentControlPoints = clonePoints(appState.autoControlPoints);
   appState.currentProfile.joints = cloneJoints(appState.autoJoints);
+  appState.manualAllJoints = false;
   recomputeFromManualPoints();
+  updateControlButtons();
 }
 
 function renderFrozenCanvas(interactive = true) {
@@ -626,10 +767,11 @@ function renderFrozenCanvas(interactive = true) {
   ctx.drawImage(appState.frozenImageCanvas, 0, 0, w, h);
   drawAnalysisOverlay(ctx, w, h, {
     joints: appState.currentProfile?.joints,
-    contourPoints: appState.currentContourPoints,
+    contourPoints: appState.manualAllJoints ? null : appState.currentContourPoints,
     controlPoints: appState.currentControlPoints,
     result: appState.currentResult,
     interactive,
+    manualAllJoints: appState.manualAllJoints,
     activeHandleKey: interactive ? appState.activeHandleKey : null,
     showGuide: false,
   });
@@ -637,16 +779,28 @@ function renderFrozenCanvas(interactive = true) {
 
 function recomputeFromManualPoints() {
   if (!appState.currentProfile || !appState.currentControlPoints) return;
+  const j = appState.currentProfile.joints;
+
+  // 依據髖與踝相對位置動態更新面向（方便手動標點支援朝左或朝右）
+  if (j.ankle && j.hip) {
+    appState.currentProfile.facingDir = j.ankle.x - j.hip.x >= 0 ? 1 : -1;
+  }
+
   const metrics = extractBiomechanicalMetrics({
-    joints: appState.currentProfile.joints,
+    joints: j,
     facingDir: appState.currentProfile.facingDir,
     spineControlPoints: appState.currentControlPoints,
     aspectRatio: appState.aspectRatio,
+    isManualPoints: appState.manualAllJoints,
   });
   if (!metrics) return;
 
-  const result = classifySitAndReach(metrics);
+  const result = metrics.postureValid ? classifySitAndReach(metrics) : null;
   appState.currentResult = result;
+  els.facingBadge.textContent =
+    appState.currentProfile.facingDir >= 0 ? '偵測面向：朝右 →' : '偵測面向：← 朝左';
+  els.facingBadge.classList.remove('hidden');
+
   renderFrozenCanvas(true);
   renderWarnings(metrics.warnings);
   renderResultDashboard(result);
@@ -668,7 +822,8 @@ function onCanvasPointerDown(e) {
   const pos = getCanvasNormCoord(e);
   const handles = getInteractiveHandles(
     appState.currentControlPoints,
-    appState.currentProfile.joints
+    appState.currentProfile.joints,
+    appState.manualAllJoints
   );
   const rect = els.canvas.getBoundingClientRect();
   const hitRadiusPx = 30;
@@ -698,21 +853,28 @@ function onCanvasPointerMove(e) {
   if (!appState.activeHandleKey || appState.mode !== 'frozen') return;
   const pos = getCanvasNormCoord(e);
   const key = appState.activeHandleKey;
+  const j = appState.currentProfile?.joints;
 
   if (key in appState.currentControlPoints) {
     appState.currentControlPoints[key] = pos;
-  } else if (key === 'footIndex' && appState.currentProfile?.joints) {
-    appState.currentProfile.joints.footIndex = {
-      ...appState.currentProfile.joints.footIndex,
-      ...pos,
-    };
-  } else if (key === 'handTip' && appState.currentProfile?.joints) {
-    const j = appState.currentProfile.joints;
-    if (j.index) {
-      j.index = { ...j.index, ...pos };
-    } else if (j.wrist) {
-      j.wrist = { ...j.wrist, ...pos };
+  } else if (key === 'handTip' && j) {
+    if (j.index) j.index = { ...j.index, ...pos };
+    else if (j.wrist) j.wrist = { ...j.wrist, ...pos };
+    // 手動模式下同步更新手肘/手腕視覺連線
+    if (appState.manualAllJoints && j.shoulder && j.index) {
+      j.wrist = {
+        x: j.shoulder.x + 0.85 * (j.index.x - j.shoulder.x),
+        y: j.shoulder.y + 0.85 * (j.index.y - j.shoulder.y),
+        visibility: 1,
+      };
+      j.elbow = {
+        x: (j.shoulder.x + j.wrist.x) / 2,
+        y: (j.shoulder.y + j.wrist.y) / 2,
+        visibility: 1,
+      };
     }
+  } else if (j && key in j) {
+    j[key] = { ...j[key], ...pos };
   }
 
   recomputeFromManualPoints();
@@ -728,7 +890,7 @@ function onCanvasPointerUp(e) {
 }
 
 // ============================
-// UI 渲染函式（嚴格使用 textContent 防 XSS）
+// UI 渲染函式（嚴格防 XSS）
 // ============================
 function updateControlButtons() {
   const isLive = appState.mode === 'live';
@@ -738,7 +900,11 @@ function updateControlButtons() {
   els.btnStopCam.classList.toggle('hidden', !isLive);
   els.btnFlipCam.disabled = !isLive;
   els.btnFreeze.classList.toggle('hidden', !isLive);
+  els.btnFreeze.disabled = !isLive || !appState.currentProfile;
   els.btnResumeLive.classList.toggle('hidden', !isFrozen);
+  els.btnRotatePhoto.classList.toggle('hidden', !isFrozen);
+  els.btnManualMode.classList.toggle('hidden', !isFrozen);
+  els.btnManualMode.classList.toggle('active', appState.manualAllJoints);
   els.btnResetPoints.classList.toggle('hidden', !isFrozen || !appState.autoControlPoints);
   els.btnExportPng.disabled = !appState.currentResult;
 }
@@ -794,11 +960,8 @@ function renderResultDashboard(result) {
 
   els.resultSummary.textContent = info.summaryZh;
   els.resultAdvice.textContent = info.clinicalAdvice;
-
-  // 受控靜態 SVG 示意圖（來自 types-data.js，無使用者輸入）
   els.resultSvgSlot.innerHTML = info.svg;
 
-  // 肌群狀態徽章
   els.muscleGrid.textContent = '';
   const muscleLabels = [
     ['hamstrings', '腿後肌'],
@@ -821,10 +984,13 @@ function renderResultDashboard(result) {
     els.muscleGrid.appendChild(card);
   }
 
-  // 六項生物力學量測數值
   const m = result.metrics;
   const rows = [
-    ['踝背屈角', `${Math.round(m.ankleAngleDeg)}°`, m.ankleAngleDeg >= 109 ? 'alert' : 'ok'],
+    [
+      '踝背屈角',
+      `${Math.round(m.ankleAngleDeg)}°`,
+      m.ankleAngleDeg >= CALF_TIGHT_THRESHOLD_DEG ? 'alert' : 'ok',
+    ],
     [
       '骨盆傾角',
       `${m.pelvicTiltDeg >= 0 ? '+' : ''}${Math.round(m.pelvicTiltDeg)}°`,
@@ -947,7 +1113,6 @@ function selectAtlasType(code) {
   els.atlasDetail.append(header, summary, cuesTitle, ul, adviceBox);
 }
 
-// 輔助深拷貝
 function clonePoints(pts) {
   if (!pts) return null;
   const out = {};

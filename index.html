@@ -48,102 +48,110 @@
         <span id="errorText"></span>
       </div>
 
-      <!-- 影像舞台 -->
-      <div class="stage-card">
-        <div class="stage-viewport">
-          <video id="cameraVideo" playsinline muted autoplay class="hidden-video"></video>
-          <canvas id="stageCanvas" width="960" height="540" aria-label="姿勢分析畫面"></canvas>
+      <div class="assess-layout">
+        <!-- 影像舞台 -->
+        <div class="stage-card">
+          <div class="stage-viewport">
+            <video id="cameraVideo" playsinline muted autoplay class="hidden-video"></video>
+            <canvas id="stageCanvas" width="960" height="540" aria-label="姿勢分析畫面"></canvas>
 
-          <div id="stagePlaceholder" class="stage-placeholder">
-            <div class="placeholder-icon" aria-hidden="true">📷</div>
-            <h2>開啟手機後置鏡頭或匯入側面照片</h2>
-            <p>請讓受測者穿合身衣著、雙膝伸直採 90° 純側面長坐前屈，系統將自動追蹤骨架與背部曲度並即時判定 Type A–H。</p>
-            <div class="privacy-note">
-              🔒 所有影像僅於您的手機本機運算，絕不上傳雲端或保留病患個資
-            </div>
-          </div>
-
-          <div id="facingBadge" class="floating-badge hidden">偵測面向：朝右 →</div>
-          <div id="warningStack" class="warning-stack" aria-live="polite"></div>
-        </div>
-
-        <div id="refineTip" class="refine-tip hidden">
-          ✋ 定格微調模式：可直接用手指拖曳畫面上的「薦骨 / 腰椎 / 胸椎 / 頸胸 / 腳尖 / 指尖」圓點，即時重新計算分類
-        </div>
-
-        <!-- 主控按鈕列 -->
-        <div class="controls-bar">
-          <button type="button" id="btnStartCam" class="btn btn-primary">
-            ▶ 啟動鏡頭
-          </button>
-          <button type="button" id="btnStopCam" class="btn btn-danger hidden">
-            ■ 停止鏡頭
-          </button>
-          <button type="button" id="btnFreeze" class="btn btn-accent hidden">
-            📸 定格微調
-          </button>
-          <button type="button" id="btnResumeLive" class="btn btn-primary hidden">
-            ▶ 恢復即時
-          </button>
-          <button type="button" id="btnFlipCam" class="btn btn-secondary" disabled>
-            🔄 切換鏡頭
-          </button>
-          <label class="btn btn-secondary file-btn">
-            🖼️ 匯入照片
-            <input type="file" id="photoInput" accept="image/*" hidden />
-          </label>
-          <button type="button" id="btnToggleGuide" class="btn btn-ghost active">
-            📐 參考線
-          </button>
-          <button type="button" id="btnResetPoints" class="btn btn-ghost hidden">
-            ↺ 重設節點
-          </button>
-          <button type="button" id="btnExportPng" class="btn btn-success" disabled>
-            💾 下載圖卡
-          </button>
-        </div>
-      </div>
-
-      <!-- 即時判定儀表板 -->
-      <div class="result-card" aria-live="polite">
-        <div id="resultEmpty" class="result-empty">
-          啟動鏡頭或匯入照片後，此處將即時顯示 Type A–H 判定結果、受影響肌群與六項生物力學量測數據。
-        </div>
-
-        <div id="resultContent" class="result-content hidden">
-          <div class="result-header">
-            <div class="result-primary">
-              <span id="resultTypeBadge" class="type-pill-lg">Type A</span>
-              <div>
-                <h2 id="resultNameZh">正常型</h2>
-                <p id="resultNameEn" class="en-sub">Normal Length</p>
+            <div id="stagePlaceholder" class="stage-placeholder">
+              <div class="placeholder-icon" aria-hidden="true">📷</div>
+              <h2>開啟手機後置鏡頭或匯入側面照片</h2>
+              <p>請讓受測者穿合身衣著、雙腿水平伸直採 90° 純側面長坐前屈（建議手機橫向拍攝以獲得最佳背部解析度）。</p>
+              <div class="privacy-note">
+                🔒 所有影像僅於您的手機本機運算，絕不上傳雲端或保留病患個資
               </div>
             </div>
-            <div class="confidence-box">
-              <strong id="resultConfidence">信心度 0%</strong>
-              <span id="resultRunnerUp">次可能：--</span>
-            </div>
+
+            <div id="facingBadge" class="floating-badge hidden">偵測面向：朝右 →</div>
+            <div id="warningStack" class="warning-stack" aria-live="polite"></div>
           </div>
 
-          <div class="result-body-grid">
-            <div class="result-svg-box">
-              <span class="box-label">標準對照示意圖</span>
-              <div id="resultSvgSlot"></div>
-            </div>
-            <div class="result-text-box">
-              <p id="resultSummary" class="detail-desc"></p>
-              <div class="advice-box">
-                <strong>臨床介入參考：</strong>
-                <span id="resultAdvice"></span>
+          <div id="refineTip" class="refine-tip hidden">
+            ✋ 微調模式：可直接用手指拖曳畫面上的彩色圓點微調位置，系統立即重算 Type A–H
+          </div>
+
+          <!-- 主控按鈕列 -->
+          <div class="controls-bar">
+            <button type="button" id="btnStartCam" class="btn btn-primary">
+              ▶ 啟動鏡頭
+            </button>
+            <button type="button" id="btnStopCam" class="btn btn-danger hidden">
+              ■ 停止鏡頭
+            </button>
+            <button type="button" id="btnFreeze" class="btn btn-accent hidden" disabled>
+              📸 定格微調
+            </button>
+            <button type="button" id="btnResumeLive" class="btn btn-primary hidden">
+              ▶ 恢復即時
+            </button>
+            <button type="button" id="btnRotatePhoto" class="btn btn-secondary hidden">
+              ⟳ 旋轉 90°
+            </button>
+            <button type="button" id="btnManualMode" class="btn btn-ghost hidden">
+              ✏️ 手動標點
+            </button>
+            <button type="button" id="btnFlipCam" class="btn btn-secondary" disabled>
+              🔄 切換鏡頭
+            </button>
+            <label class="btn btn-secondary file-btn">
+              🖼️ 匯入照片
+              <input type="file" id="photoInput" accept="image/*" hidden />
+            </label>
+            <button type="button" id="btnToggleGuide" class="btn btn-ghost active">
+              📐 參考線
+            </button>
+            <button type="button" id="btnResetPoints" class="btn btn-ghost hidden">
+              ↺ 重設節點
+            </button>
+            <button type="button" id="btnExportPng" class="btn btn-success" disabled>
+              💾 儲存圖卡
+            </button>
+          </div>
+        </div>
+
+        <!-- 即時判定儀表板 -->
+        <div class="result-card" aria-live="polite">
+          <div id="resultEmpty" class="result-empty">
+            啟動鏡頭或匯入照片後，此處將即時顯示 Type A–H 判定結果、受影響肌群與六項生物力學量測數據。
+          </div>
+
+          <div id="resultContent" class="result-content hidden">
+            <div class="result-header">
+              <div class="result-primary">
+                <span id="resultTypeBadge" class="type-pill-lg">Type A</span>
+                <div>
+                  <h2 id="resultNameZh">正常型</h2>
+                  <p id="resultNameEn" class="en-sub">Normal Length</p>
+                </div>
+              </div>
+              <div class="confidence-box">
+                <strong id="resultConfidence">信心度 0%</strong>
+                <span id="resultRunnerUp">次可能：--</span>
               </div>
             </div>
+
+            <div class="result-body-grid">
+              <div class="result-svg-box">
+                <span class="box-label">標準對照示意圖</span>
+                <div id="resultSvgSlot"></div>
+              </div>
+              <div class="result-text-box">
+                <p id="resultSummary" class="detail-desc"></p>
+                <div class="advice-box">
+                  <strong>臨床介入參考：</strong>
+                  <span id="resultAdvice"></span>
+                </div>
+              </div>
+            </div>
+
+            <h3 class="section-subtitle">肌群長度狀態判讀</h3>
+            <div id="muscleGrid" class="muscle-grid"></div>
+
+            <h3 class="section-subtitle">即時生物力學量化數據</h3>
+            <div id="metricsGrid" class="metrics-grid"></div>
           </div>
-
-          <h3 class="section-subtitle">肌群長度狀態判讀</h3>
-          <div id="muscleGrid" class="muscle-grid"></div>
-
-          <h3 class="section-subtitle">即時生物力學量化數據</h3>
-          <div id="metricsGrid" class="metrics-grid"></div>
         </div>
       </div>
     </section>

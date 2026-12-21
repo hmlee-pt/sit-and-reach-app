@@ -1,13 +1,22 @@
 /**
  * Canvas 視覺疊加層繪製與本機 PNG 評估圖卡匯出模組
- * 完全於瀏覽器本機繪製，不將任何影像傳送至外部伺服器。
+ * - 內建相容 iOS 15 與舊版瀏覽器之圓角矩形繪製（不依賴原生 ctx.roundRect）
+ * - 支援 iOS / Android 原生系統分享一鍵存入相簿（Web Share API），桌機自動降級為檔案下載
+ * - 支援定格微調與純手動標點模式（完整可拖曳關鍵點）
  */
+
+import { CALF_TIGHT_THRESHOLD_DEG } from './classifier.js';
 
 const HANDLE_LABELS = {
   sacrum: '薦骨',
   lumbar: '腰椎',
   thoracic: '胸椎',
   cervical: '頸胸',
+  shoulder: '肩',
+  hip: '髖',
+  knee: '膝',
+  ankle: '踝',
+  heel: '足跟',
   footIndex: '腳尖',
   handTip: '指尖',
 };
@@ -17,19 +26,35 @@ const HANDLE_COLORS = {
   lumbar: '#ec4899',
   thoracic: '#38bdf8',
   cervical: '#a855f7',
+  shoulder: '#94a3b8',
+  hip: '#fb923c',
+  knee: '#cbd5e1',
+  ankle: '#34d399',
+  heel: '#14b8a6',
   footIndex: '#22c55e',
   handTip: '#eab308',
 };
 
-/**
- * 將歸一化座標 (0..1) 轉成 Canvas 像素座標
- */
 function toPx(pt, w, h) {
   return { x: pt.x * w, y: pt.y * h };
 }
 
 /**
- * 繪製側面拍攝引導參考線（在等待受測者入鏡或開啟導引時顯示）
+ * 跨瀏覽器安全圓角矩形路徑（相容 iOS 15 / 舊版平板 Safari）
+ */
+export function drawRoundRectPath(ctx, x, y, width, height, radius) {
+  const r = Math.min(radius, width / 2, height / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + width, y, x + width, y + height, r);
+  ctx.arcTo(x + width, y + height, x, y + height, r);
+  ctx.arcTo(x, y + height, x, y, r);
+  ctx.arcTo(x, y, x + width, y, r);
+  ctx.closePath();
+}
+
+/**
+ * 繪製側面拍攝引導參考線
  */
 export function drawGuideOverlay(ctx, w, h) {
   ctx.save();
@@ -42,22 +67,20 @@ export function drawGuideOverlay(ctx, w, h) {
   ctx.lineTo(w * 0.92, floorY);
   ctx.stroke();
 
-  // 邊框安全區
   ctx.strokeStyle = 'rgba(56, 189, 248, 0.28)';
   ctx.strokeRect(w * 0.06, h * 0.14, w * 0.88, h * 0.72);
   ctx.setLineDash([]);
 
-  // 提示文字
-  const fontSize = Math.max(12, Math.round(w * 0.024));
+  const fontSize = Math.max(12, Math.round(w * 0.023));
   ctx.font = `600 ${fontSize}px system-ui, -apple-system, sans-serif`;
-  ctx.fillStyle = 'rgba(226, 232, 240, 0.78)';
+  ctx.fillStyle = 'rgba(226, 232, 240, 0.8)';
   ctx.textAlign = 'center';
-  ctx.fillText('請保持 90° 純側面全身入鏡，雙膝伸直貼於水平線', w * 0.5, floorY + fontSize * 1.45);
+  ctx.fillText('請保持 90° 純側面全身入鏡，雙腿水平伸直貼於參考線', w * 0.5, floorY + fontSize * 1.45);
   ctx.restore();
 }
 
 /**
- * 繪製平滑三次貝茲樣條（Catmull-Rom 轉貝茲）
+ * 繪製平滑三次貝茲樣條
  */
 function drawSmoothSpline(ctx, pts, color, lineWidth) {
   if (!pts || pts.length < 2) return;
@@ -98,6 +121,7 @@ export function drawAnalysisOverlay(ctx, w, h, state) {
     controlPoints,
     result,
     interactive = false,
+    manualAllJoints = false,
     activeHandleKey = null,
     showGuide = false,
   } = state;
@@ -112,7 +136,6 @@ export function drawAnalysisOverlay(ctx, w, h, state) {
 
   ctx.save();
 
-  // 1. 骨架連線（依據健康/緊繃狀態著色）
   const drawBone = (a, b, color, width = 3.2 * scale) => {
     if (!a || !b) return;
     const pa = toPx(a, w, h);
@@ -127,7 +150,7 @@ export function drawAnalysisOverlay(ctx, w, h, state) {
   };
 
   const kneeWarn = metrics && metrics.kneeAngleDeg < 160;
-  const calfTight = metrics && metrics.ankleAngleDeg >= 109;
+  const calfTight = metrics && metrics.ankleAngleDeg >= CALF_TIGHT_THRESHOLD_DEG;
   const hamstringTight = metrics && metrics.pelvicTiltDeg <= -6;
 
   // 腿部與足部
@@ -153,7 +176,7 @@ export function drawAnalysisOverlay(ctx, w, h, state) {
   drawBone(joints.shoulder, joints.elbow, 'rgba(148,163,184,0.8)', 2.8 * scale);
   drawBone(joints.elbow, joints.wrist, 'rgba(148,163,184,0.8)', 2.8 * scale);
   if (joints.index) {
-    drawBone(joints.wrist, joints.index, '#eab308', 2.8 * scale);
+    drawBone(joints.wrist || joints.shoulder, joints.index, '#eab308', 2.8 * scale);
   }
 
   // 關鍵關節點
@@ -178,29 +201,27 @@ export function drawAnalysisOverlay(ctx, w, h, state) {
     ctx.stroke();
   }
 
-  // 2. 背部外輪廓曲線（依腰椎與胸椎狀態上色）
+  // 背部外輪廓曲線
   const lumbarColor = !metrics
     ? '#38bdf8'
     : metrics.lumbarBendDeg <= -5.5
-      ? '#ec4899' // Lordosis 內凹前凸
+      ? '#ec4899'
       : metrics.lumbarBendDeg <= 11
-        ? '#fb7185' // 平直緊繃
-        : '#22c55e'; // 正常圓弧
+        ? '#fb7185'
+        : '#22c55e';
 
   const thoracicColor = !metrics
     ? '#38bdf8'
     : metrics.thoracicBendDeg >= 38 && metrics.lumbarBendDeg <= 12
-      ? '#38bdf8' // 上背過度拉長代償
+      ? '#38bdf8'
       : '#22c55e';
 
   if (interactive && controlPoints) {
-    // 手動微調模式：直接由 4 個控制點畫出即時平滑脊椎曲線
     const pS = toPx(controlPoints.sacrum, w, h);
     const pL = toPx(controlPoints.lumbar, w, h);
     const pT = toPx(controlPoints.thoracic, w, h);
     const pC = toPx(controlPoints.cervical, w, h);
 
-    // 外光暈
     drawSmoothSpline(ctx, [pS, pL, pT, pC], 'rgba(15, 23, 42, 0.75)', 9 * scale);
     drawSmoothSpline(ctx, [pS, pL, pT], lumbarColor, 5 * scale);
     drawSmoothSpline(ctx, [pL, pT, pC], thoracicColor, 4.2 * scale);
@@ -215,8 +236,8 @@ export function drawAnalysisOverlay(ctx, w, h, state) {
     drawSmoothSpline(ctx, upperPts, thoracicColor, 4.8 * scale);
   }
 
-  // 3. 浮動角度標籤（踝角與腰椎曲度）
-  if (metrics) {
+  // 浮動角度標籤
+  if (metrics && metrics.postureValid !== false) {
     const fontSize = Math.max(11, Math.round(12 * scale));
     ctx.font = `700 ${fontSize}px system-ui, -apple-system, sans-serif`;
 
@@ -227,8 +248,7 @@ export function drawAnalysisOverlay(ctx, w, h, state) {
       const bx = Math.max(6, Math.min(w - tw - padX * 2 - 6, x));
       const by = Math.max(fontSize + 8, Math.min(h - 10, y));
       ctx.fillStyle = bg;
-      ctx.beginPath();
-      ctx.roundRect(bx, by - fontSize - padY, tw + padX * 2, fontSize + padY * 2, 6 * scale);
+      drawRoundRectPath(ctx, bx, by - fontSize - padY, tw + padX * 2, fontSize + padY * 2, 6 * scale);
       ctx.fill();
       ctx.fillStyle = '#ffffff';
       ctx.textAlign = 'left';
@@ -262,9 +282,9 @@ export function drawAnalysisOverlay(ctx, w, h, state) {
     }
   }
 
-  // 4. 定格微調控制點（大型觸控手柄）
+  // 定格微調／手動標點控制手柄
   if (interactive && controlPoints) {
-    const handles = getInteractiveHandles(controlPoints, joints);
+    const handles = getInteractiveHandles(controlPoints, joints, manualAllJoints);
     const r = Math.max(10, 11 * scale);
     const fontSize = Math.max(11, Math.round(11.5 * scale));
 
@@ -274,13 +294,11 @@ export function drawAnalysisOverlay(ctx, w, h, state) {
       const isActive = key === activeHandleKey;
       const col = HANDLE_COLORS[key] || '#38bdf8';
 
-      // 外環（觸控視覺提示）
-      ctx.fillStyle = isActive ? 'rgba(255,255,255,0.35)' : 'rgba(15,23,42,0.45)';
+      ctx.fillStyle = isActive ? 'rgba(255,255,255,0.38)' : 'rgba(15,23,42,0.48)';
       ctx.beginPath();
-      ctx.arc(p.x, p.y, r * (isActive ? 1.55 : 1.3), 0, Math.PI * 2);
+      ctx.arc(p.x, p.y, r * (isActive ? 1.55 : 1.28), 0, Math.PI * 2);
       ctx.fill();
 
-      // 內圓
       ctx.fillStyle = col;
       ctx.strokeStyle = '#ffffff';
       ctx.lineWidth = 2.4 * scale;
@@ -289,16 +307,13 @@ export function drawAnalysisOverlay(ctx, w, h, state) {
       ctx.fill();
       ctx.stroke();
 
-      // 標籤
       ctx.font = `700 ${fontSize}px system-ui, -apple-system, sans-serif`;
-      ctx.fillStyle = '#0f172a';
       const label = HANDLE_LABELS[key] || key;
       const tw = ctx.measureText(label).width;
-      const lx = Math.max(4, Math.min(w - tw - 12, p.x + r * 1.1));
+      const lx = Math.max(4, Math.min(w - tw - 12, p.x + r * 1.05));
       const ly = Math.max(fontSize + 4, Math.min(h - 6, p.y + fontSize * 0.35));
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
-      ctx.beginPath();
-      ctx.roundRect(lx - 4, ly - fontSize, tw + 8, fontSize + 5, 4);
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.86)';
+      drawRoundRectPath(ctx, lx - 4, ly - fontSize, tw + 8, fontSize + 5, 4);
       ctx.fill();
       ctx.fillStyle = '#f8fafc';
       ctx.textAlign = 'left';
@@ -310,9 +325,9 @@ export function drawAnalysisOverlay(ctx, w, h, state) {
 }
 
 /**
- * 統一定格模式可拖曳控制點集合
+ * 統一定格微調／純手動標點之可拖曳控制點集合
  */
-export function getInteractiveHandles(controlPoints, joints) {
+export function getInteractiveHandles(controlPoints, joints, manualAllJoints = false) {
   const handles = {};
   if (controlPoints) {
     handles.sacrum = controlPoints.sacrum;
@@ -320,16 +335,25 @@ export function getInteractiveHandles(controlPoints, joints) {
     handles.thoracic = controlPoints.thoracic;
     handles.cervical = controlPoints.cervical;
   }
+  if (manualAllJoints && joints) {
+    if (joints.shoulder) handles.shoulder = joints.shoulder;
+    if (joints.hip) handles.hip = joints.hip;
+    if (joints.knee) handles.knee = joints.knee;
+    if (joints.ankle) handles.ankle = joints.ankle;
+    if (joints.heel) handles.heel = joints.heel;
+  }
   if (joints?.footIndex) handles.footIndex = joints.footIndex;
   if (joints?.index || joints?.wrist) handles.handTip = joints.index || joints.wrist;
   return handles;
 }
 
 /**
- * 本機合成完整 PNG 評估報告圖卡並觸發下載（零伺服器上傳、無個資留存）
+ * 本機合成完整 PNG 評估報告圖卡：
+ * - 手機支援 Web Share API (files) 時（iOS Safari 15+ / Android Chrome）可直接叫出原生分享存進相簿
+ * - 桌機或不支援檔案分享時自動降級為瀏覽器本機下載
  */
-export function exportReportPng({ sourceCanvas, result }) {
-  if (!sourceCanvas || !result) return;
+export async function exportReportPng({ sourceCanvas, result }) {
+  if (!sourceCanvas || !result) return { method: 'none' };
 
   const outW = 1080;
   const srcRatio = sourceCanvas.height / Math.max(1, sourceCanvas.width);
@@ -343,11 +367,9 @@ export function exportReportPng({ sourceCanvas, result }) {
   card.height = outH;
   const ctx = card.getContext('2d');
 
-  // 背景
   ctx.fillStyle = '#0b1120';
   ctx.fillRect(0, 0, outW, outH);
 
-  // 頂部標題列
   ctx.fillStyle = '#111827';
   ctx.fillRect(0, 0, outW, headerH);
   ctx.fillStyle = '#38bdf8';
@@ -367,7 +389,6 @@ export function exportReportPng({ sourceCanvas, result }) {
   ctx.font = '500 22px system-ui, -apple-system, sans-serif';
   ctx.fillText(`評估時間：${stamp}（100% 裝置本機運算，無個資與雲端紀錄）`, 36, 90);
 
-  // 標註影像（維持原比例置中）
   const targetBoxW = outW - 72;
   const scale = Math.min(targetBoxW / sourceCanvas.width, imgH / sourceCanvas.height);
   const drawW = Math.round(sourceCanvas.width * scale);
@@ -376,22 +397,18 @@ export function exportReportPng({ sourceCanvas, result }) {
   const drawY = headerH + 20 + Math.round((imgH - drawH) / 2);
 
   ctx.fillStyle = '#020617';
-  ctx.beginPath();
-  ctx.roundRect(36, headerH + 20, targetBoxW, imgH, 16);
+  drawRoundRectPath(ctx, 36, headerH + 20, targetBoxW, imgH, 16);
   ctx.fill();
   ctx.drawImage(sourceCanvas, drawX, drawY, drawW, drawH);
 
-  // 判定結果橫幅
   let y = headerH + imgH + 46;
   const info = result.info;
   ctx.fillStyle = '#1e293b';
-  ctx.beginPath();
-  ctx.roundRect(36, y, outW - 72, 128, 16);
+  drawRoundRectPath(ctx, 36, y, outW - 72, 128, 16);
   ctx.fill();
 
   ctx.fillStyle = info.accentColor || '#38bdf8';
-  ctx.beginPath();
-  ctx.roundRect(56, y + 22, 130, 84, 14);
+  drawRoundRectPath(ctx, 56, y + 22, 130, 84, 14);
   ctx.fill();
 
   ctx.fillStyle = '#020617';
@@ -414,7 +431,6 @@ export function exportReportPng({ sourceCanvas, result }) {
     y + 92
   );
 
-  // 六項量化數據格
   y += 148;
   const m = result.metrics;
   const metricCells = [
@@ -433,8 +449,7 @@ export function exportReportPng({ sourceCanvas, result }) {
     const cx = 36 + col * (colW + 20);
     const cy = y + row * 82;
     ctx.fillStyle = '#111827';
-    ctx.beginPath();
-    ctx.roundRect(cx, cy, colW, 68, 12);
+    drawRoundRectPath(ctx, cx, cy, colW, 68, 12);
     ctx.fill();
 
     ctx.fillStyle = '#94a3b8';
@@ -446,7 +461,6 @@ export function exportReportPng({ sourceCanvas, result }) {
     ctx.fillText(value, cx + 18, cy + 56);
   });
 
-  // 臨床摘要與免責聲明
   y += 178;
   ctx.fillStyle = '#cbd5e1';
   ctx.font = '500 21px system-ui, -apple-system, sans-serif';
@@ -460,16 +474,51 @@ export function exportReportPng({ sourceCanvas, result }) {
     outH - 22
   );
 
-  // 觸發下載
-  const link = document.createElement('a');
   const fileStamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(
     now.getDate()
   ).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(
     now.getMinutes()
   ).padStart(2, '0')}`;
-  link.download = `sit-and-reach-Type${result.type}-${fileStamp}.png`;
-  link.href = card.toDataURL('image/png');
-  link.click();
+  const fileName = `sit-and-reach-Type${result.type}-${fileStamp}.png`;
+
+  // 優先在行動觸控裝置嘗試原生 Web Share API（iOS Safari 可一鍵「儲存影像」進相簿）
+  const isTouchMobile =
+    typeof navigator !== 'undefined' &&
+    typeof window !== 'undefined' &&
+    ('ontouchstart' in window || navigator.maxTouchPoints > 0);
+
+  const blob = await new Promise((resolve) => card.toBlob(resolve, 'image/png'));
+  if (blob && isTouchMobile && navigator.share && navigator.canShare) {
+    try {
+      const file = new File([blob], fileName, { type: 'image/png' });
+      if (navigator.canShare({ files: [file] })) {
+        await navigator.share({
+          files: [file],
+          title: `坐姿體前屈評估報告 Type ${result.type}`,
+        });
+        return { method: 'share' };
+      }
+    } catch (err) {
+      // 使用者主動取消分享表單時不視為錯誤，亦不再重複下載
+      if (err?.name === 'AbortError') {
+        return { method: 'cancelled' };
+      }
+    }
+  }
+
+  // 標準瀏覽器本機下載備援
+  const link = document.createElement('a');
+  link.download = fileName;
+  if (blob) {
+    const url = URL.createObjectURL(blob);
+    link.href = url;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  } else {
+    link.href = card.toDataURL('image/png');
+    link.click();
+  }
+  return { method: 'download' };
 }
 
 function wrapText(ctx, text, x, y, maxWidth, lineHeight) {
