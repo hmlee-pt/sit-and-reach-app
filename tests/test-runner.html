@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>坐姿體前屈 Type A–H 自動化單元測試</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #0b1120;
+      color: #f8fafc;
+      max-width: 860px;
+      margin: 24px auto;
+      padding: 0 16px;
+    }
+    .summary {
+      padding: 14px 18px;
+      border-radius: 12px;
+      font-weight: 700;
+      margin-bottom: 16px;
+    }
+    .summary.pass { background: rgba(34, 197, 94, 0.18); border: 1px solid #22c55e; color: #86efac; }
+    .summary.fail { background: rgba(244, 63, 94, 0.18); border: 1px solid #f43f5e; color: #fecdd3; }
+    ul { list-style: none; padding: 0; }
+    li {
+      padding: 10px 12px;
+      margin-bottom: 6px;
+      border-radius: 8px;
+      background: #111827;
+      border: 1px solid rgba(148, 163, 184, 0.2);
+      font-size: 0.92rem;
+    }
+    li.pass { border-left: 4px solid #22c55e; }
+    li.fail { border-left: 4px solid #f43f5e; }
+    .err { color: #fda4af; display: block; margin-top: 4px; font-family: monospace; font-size: 0.84rem; }
+  </style>
+</head>
+<body>
+  <h1>坐姿體前屈 Type A–H 自動化單元測試</h1>
+  <div id="summary" class="summary">執行中...</div>
+  <ul id="list"></ul>
+
+  <script type="module">
+    import { runAllTests } from './classifier.test.mjs';
+
+    const report = runAllTests();
+    window.__TEST_REPORT__ = report;
+
+    const summaryEl = document.getElementById('summary');
+    summaryEl.className = `summary ${report.allPassed ? 'pass' : 'fail'}`;
+    summaryEl.textContent = report.allPassed
+      ? `✅ 全部通過：${report.passed} / ${report.total} 項測試`
+      : `❌ 測試失敗：通過 ${report.passed}，失敗 ${report.failed}（共 ${report.total} 項）`;
+
+    const listEl = document.getElementById('list');
+    for (const r of report.results) {
+      const li = document.createElement('li');
+      li.className = r.passed ? 'pass' : 'fail';
+      li.textContent = `${r.passed ? '✔' : '✘'} ${r.name}`;
+      if (!r.passed && r.error) {
+        const span = document.createElement('span');
+        span.className = 'err';
+        span.textContent = r.error;
+        li.appendChild(span);
+      }
+      listEl.appendChild(li);
+    }
+  </script>
+</body>
+</html>
