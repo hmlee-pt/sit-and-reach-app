@@ -1,6 +1,12 @@
 /**
  * 坐姿體前屈（Type A–H）核心生物力學特徵提取與分類引擎
  * 純函式設計，100% 於手機瀏覽器本機運算，零網路請求。
+ *
+ * v2 演算法校準重點：
+ * 1. 校正 MediaPipe 足跟(heel)→腳尖(footIndex) 之固有解剖斜角（~16°），
+ *    避免正常 90° 足背屈被誤判為小腿緊繃（Type B / Type G）。
+ * 2. 以平滑連續權重取代生硬門檻跳躍，提升邊界姿勢之信心度合理性。
+ * 3. 新增雙腿水平防呆閘門（|legAngle| > 35° 時攔截旋轉 90° 照片或站姿，避免輸出錯誤 Type）。
  */
 
 import { TYPE_ORDER, TYPES_DATA } from './types-data.js';
@@ -32,6 +38,17 @@ export const LANDMARK = {
 const RAD_TO_DEG = 180 / Math.PI;
 const DEG_TO_RAD = Math.PI / 180;
 
+// 真人足部解剖校正：足跟位於腳底後方、腳尖位於腳背前方，
+// 即使腳底完全垂直於小腿（90° 正常背屈），heel->footIndex 斜線夾角仍約 106°~112°。
+export const HEEL_TOE_ANATOMICAL_OFFSET_DEG = 16;
+
+// 明確小腿緊繃（蹠屈）之校正後踝角參考門檻
+export const CALF_TIGHT_THRESHOLD_DEG = 116;
+
+function clamp(val, min, max) {
+  return Math.max(min, Math.min(max, val));
+}
+
 /**
  * 計算兩向量間夾角（0..180°）
  */
@@ -39,12 +56,12 @@ function angleBetweenDeg(ax, ay, bx, by) {
   const la = Math.hypot(ax, ay);
   const lb = Math.hypot(bx, by);
   if (la < 1e-6 || lb < 1e-6) return 0;
-  const cos = Math.max(-1, Math.min(1, (ax * bx + ay * by) / (la * lb)));
+  const cos = clamp((ax * bx + ay * by) / (la * lb), -1, 1);
   return Math.acos(cos) * RAD_TO_DEG;
 }
 
 /**
- * 計算從向量 A 旋轉到向量 B 的有號前屈轉角（在病患局部座標系：+X 朝向腳尖，+Y 朝上）
+ * 計算從向量 A 旋轉到向量 B 的有號前屈轉角（病患局部座標：+X 朝腳尖，+Y 朝上）
  * 正值 = 順時針向前彎曲（凸圓弧 flexion）
  * 零值 = 直線（平直 flat）
  * 負值 = 逆時針向內凹陷（前凸 lordosis）
@@ -54,7 +71,6 @@ export function signedFlexionTurnDeg(ax, ay, bx, by) {
   const lb = Math.hypot(bx, by);
   if (la < 1e-6 || lb < 1e-6) return 0;
   const dot = ax * bx + ay * by;
-  // 在 +X 右、+Y 上座標中，順時針（前彎）對應 ax*by - ay*bx < 0，故取負號使前彎為正
   const cross = -(ax * by - ay * bx);
   return Math.atan2(cross, dot) * RAD_TO_DEG;
 }
@@ -106,16 +122,16 @@ export function selectProfileSide(landmarks) {
     footIndex: pick(LANDMARK.LEFT_FOOT_INDEX, LANDMARK.RIGHT_FOOT_INDEX),
   };
 
-  // 核心關節完整度與可見度檢查
   const coreJoints = [joints.shoulder, joints.hip, joints.knee, joints.ankle, joints.footIndex];
   const minVisibility = Math.min(...coreJoints.map((j) => j?.visibility ?? 1));
   const outOfFrame = coreJoints.some(
     (j) => !j || j.x < 0.01 || j.x > 0.99 || j.y < 0.01 || j.y > 0.99
   );
 
-  // 偵測面向方向（+1 面朝右，-1 面朝左）
-  const dxFoot = joints.footIndex.x - joints.hip.x;
-  const facingDir = dxFoot >= 0 ? 1 : -1;
+  // 偵測面向方向（+1 面朝右，-1 面朝左）；若腿偏垂直則退回肩/腳尖水平差
+  const dxFoot = joints.ankle.x - joints.hip.x;
+  const dxToe = joints.footIndex.x - joints.hip.x;
+  const facingDir = (Math.abs(dxFoot) > 0.04 ? dxFoot : dxToe) >= 0 ? 1 : -1;
 
   return {
     side,
@@ -127,42 +143,47 @@ export function selectProfileSide(landmarks) {
 }
 
 /**
- * 提取五維（共六項）標準化生物力學指標
+ * 提取六項標準化生物力學指標
  * @param {object} params
- * @param {object} params.joints - selectProfileSide 產出的側面關節點（歸一化座標 0..1）
+ * @param {object} params.joints - 側面關節點（歸一化座標 0..1）
  * @param {number} params.facingDir - +1 面朝右，-1 面朝左
- * @param {object|null} params.spineControlPoints - { sacrum, lumbar, thoracic, cervical }（歸一化座標 0..1）
+ * @param {object|null} params.spineControlPoints - { sacrum, lumbar, thoracic, cervical }
  * @param {number} [params.aspectRatio=1] - 畫面寬高比 width / height
+ * @param {boolean} [params.isManualPoints=false] - 是否為手動標點（手動標足底垂直時不套用 MediaPipe 斜角偏移）
  */
 export function extractBiomechanicalMetrics({
   joints,
   facingDir,
   spineControlPoints = null,
   aspectRatio = 1,
+  isManualPoints = false,
 }) {
   if (!joints || !joints.hip || !joints.shoulder || !joints.knee || !joints.ankle || !joints.footIndex) {
     return null;
   }
 
-  // 1. 轉入等比例座標（修正手機直式/橫式寬高比，確保角度不失真）
+  // 1. 轉入等比例空間（修正直式/橫式/平板寬高比）
   const toIso = (p) => ({ x: p.x * aspectRatio, y: p.y });
   const hIso = toIso(joints.hip);
   const aIso = toIso(joints.ankle);
 
-  // 2. 計算水平補償角（以 髖→踝 作為地板基準線，容許手機微傾 ±18°）
+  // 2. 檢查雙腿是否大致水平（防呆：攔截旋轉 90° 照片或站姿體前屈）
   const rawLegDx = (aIso.x - hIso.x) * facingDir;
-  const rawLegDy = -(aIso.y - hIso.y); // 轉為 +Y 向上
+  const rawLegDy = -(aIso.y - hIso.y); // +Y 向上
   const legLength = Math.hypot(rawLegDx, rawLegDy);
   if (legLength < 0.05) return null;
 
   const rawTiltRad = Math.atan2(rawLegDy, rawLegDx);
   const phoneTiltDeg = rawTiltRad * RAD_TO_DEG;
-  // 僅在合理傾角內自動校正水平
-  const clampedTiltRad = Math.max(-18 * DEG_TO_RAD, Math.min(18 * DEG_TO_RAD, rawTiltRad));
+
+  const isHorizontalLegs = Math.abs(phoneTiltDeg) <= 35;
+
+  // 在合理傾角內自動水平補償
+  const clampedTiltRad = clamp(rawTiltRad, -18 * DEG_TO_RAD, 18 * DEG_TO_RAD);
   const cosT = Math.cos(-clampedTiltRad);
   const sinT = Math.sin(-clampedTiltRad);
 
-  // 轉換至病患局部座標：原點=髖、+X=沿腿朝腳尖、+Y=垂直地板向上、長度以腿長歸一化
+  // 病患局部座標：原點=髖、+X=沿腿朝腳尖、+Y=垂直地板向上、長度以腿長歸一化
   const toLocal = (p) => {
     const iso = toIso(p);
     const x0 = (iso.x - hIso.x) * facingDir;
@@ -192,25 +213,28 @@ export function extractBiomechanicalMetrics({
     ankle.y - knee.y
   );
 
-  // (2) 踝關節背屈/蹠屈角度（小腿向量 ankle->knee 與足部向量 heel->footIndex 夾角）
-  // 正常足背屈約 85°~102°；小腿緊繃呈蹠屈時約 112°~145°
+  // (2) 踝關節背屈／蹠屈角度（已校準 MediaPipe 足部斜角）
+  // 正常足背屈：約 75°~108°；明確小腿緊繃呈蹠屈：>= 116°
+  let rawAnkleAngleDeg;
   let ankleAngleDeg;
   if (heel) {
-    ankleAngleDeg = angleBetweenDeg(
+    rawAnkleAngleDeg = angleBetweenDeg(
       knee.x - ankle.x,
       knee.y - ankle.y,
       footIndex.x - heel.x,
       footIndex.y - heel.y
     );
+    const offset = isManualPoints ? 0 : HEEL_TOE_ANATOMICAL_OFFSET_DEG;
+    ankleAngleDeg = clamp(rawAnkleAngleDeg - offset, 60, 175);
   } else {
-    // 備援：若足跟不可見，以 ankle->footIndex 並校正結構偏移（-10°）
-    ankleAngleDeg =
-      angleBetweenDeg(
-        knee.x - ankle.x,
-        knee.y - ankle.y,
-        footIndex.x - ankle.x,
-        footIndex.y - ankle.y
-      ) - 10;
+    rawAnkleAngleDeg = angleBetweenDeg(
+      knee.x - ankle.x,
+      knee.y - ankle.y,
+      footIndex.x - ankle.x,
+      footIndex.y - ankle.y
+    );
+    const offset = isManualPoints ? 0 : 12;
+    ankleAngleDeg = clamp(rawAnkleAngleDeg - offset, 60, 175);
   }
 
   // (3) 指尖距腳尖比例（reachRatio >= 0.92 表示可碰觸或超過腳尖）
@@ -250,50 +274,71 @@ export function extractBiomechanicalMetrics({
     const C = toLocal(spineControlPoints.cervical);
 
     // 薦骨/骨盆傾角：S->L 與垂直向上 (+Y) 之夾角
-    // 正值 = 向前傾（腿後肌柔軟/正常）；負值 = 向後傾（腿後肌緊繃）
+    // 正值 = 前傾（腿後肌正常/柔軟）；負值 = 後傾（腿後肌緊繃）
     pelvicTiltDeg = Math.atan2(L.x - S.x, L.y - S.y) * RAD_TO_DEG;
 
-    // 下背（腰椎）彎曲角：S->L 轉至 L->T 之有號前屈角
-    // 正值 = 正常圓弧前彎；接近 0 = 平直緊繃；負值 = 內凹前凸（Lordosis, Type H）
+    // 下背（腰椎）彎曲角：正值 = 正常圓弧；~0 = 平直緊繃；負值 = 內凹前凸（Type H）
     lumbarBendDeg = signedFlexionTurnDeg(L.x - S.x, L.y - S.y, T.x - L.x, T.y - L.y);
 
-    // 上背（胸椎）彎曲角：L->T 轉至 T->C 之有號前屈角
-    // 過大正值（>36°）= 上背過度圓拱拉長代償（Type E, F）
+    // 上背（胸椎）彎曲角：過大正值（>=38°）= 上背過度圓拱拉長代償（Type E, F）
     thoracicBendDeg = signedFlexionTurnDeg(T.x - L.x, T.y - L.y, C.x - T.x, C.y - T.y);
   } else {
-    // 無輪廓時的粗略估計（提醒使用者需改善背景或使用定格微調）
-    pelvicTiltDeg = 90 - trunkAngleDeg - 28;
-    lumbarBendDeg = trunkAngleDeg < 52 ? 22 : 6;
-    thoracicBendDeg = trunkAngleDeg < 52 ? 24 : 16;
+    // 無輪廓遮罩時採中性估算（不再強制偏向平直/G型）
+    pelvicTiltDeg = clamp(72 - trunkAngleDeg, -25, 25);
+    lumbarBendDeg = trunkAngleDeg < 60 ? 20 : 8;
+    thoracicBendDeg = trunkAngleDeg < 60 ? 24 : 16;
   }
 
-  // 防呆警告清單
+  // 防呆警告與姿勢有效性判斷
   const warnings = [];
-  if (kneeAngleDeg < 160) {
+  let postureValid = true;
+  let invalidReason = null;
+
+  if (!isHorizontalLegs) {
+    postureValid = false;
+    invalidReason = 'NOT_HORIZONTAL_LEGS';
     warnings.push({
-      code: 'KNEE_BENT',
+      code: 'NOT_HORIZONTAL_LEGS',
       severity: 'warn',
-      message: `膝蓋略為彎曲（${Math.round(kneeAngleDeg)}°），請提醒受測者雙膝完全伸直貼地`,
+      message: `偵測到雙腿呈傾斜／垂直方向（${Math.round(phoneTiltDeg)}°），可能為照片旋轉 90° 或站姿；請點「⟳ 旋轉 90°」使雙腿水平朝左或朝右`,
     });
-  }
-  if (Math.abs(phoneTiltDeg) > 12) {
-    warnings.push({
-      code: 'PHONE_TILT',
-      severity: 'info',
-      message: `手機鏡頭略微傾斜（${Math.round(phoneTiltDeg)}°），建議保持水平拍攝`,
-    });
-  }
-  if (!hasSpineContour) {
-    warnings.push({
-      code: 'NO_CONTOUR',
-      severity: 'warn',
-      message: '背部輪廓訊號較弱，建議定格後微調背部 4 個控制點',
-    });
+  } else {
+    if (kneeAngleDeg < 160) {
+      warnings.push({
+        code: 'KNEE_BENT',
+        severity: 'warn',
+        message: `膝蓋略為彎曲（${Math.round(kneeAngleDeg)}°），請提醒受測者雙膝完全伸直貼地`,
+      });
+    }
+    if (Math.abs(phoneTiltDeg) > 12) {
+      warnings.push({
+        code: 'PHONE_TILT',
+        severity: 'info',
+        message: `手機鏡頭略微傾斜（${Math.round(phoneTiltDeg)}°），建議保持水平拍攝`,
+      });
+    }
+    if (trunkAngleDeg > 98) {
+      warnings.push({
+        code: 'NOT_BENT_YET',
+        severity: 'info',
+        message: '受測者軀幹向後傾，請先請受測者向前伸展至最大舒適幅度再判讀',
+      });
+    }
+    if (!hasSpineContour) {
+      warnings.push({
+        code: 'NO_CONTOUR',
+        severity: 'warn',
+        message: '背部輪廓訊號較弱，建議點「定格微調」或「手動標點」調整背部 4 個控制點',
+      });
+    }
   }
 
   return {
+    postureValid,
+    invalidReason,
     kneeAngleDeg,
     ankleAngleDeg,
+    rawAnkleAngleDeg,
     reachRatio,
     trunkAngleDeg,
     pelvicTiltDeg,
@@ -310,15 +355,15 @@ export function extractBiomechanicalMetrics({
  */
 const TYPE_PROFILES = {
   A: {
-    ankleAngleDeg: { mu: 92, sigma: 9, w: 2.2 },
-    pelvicTiltDeg: { mu: 15, sigma: 11, w: 1.5 },
-    lumbarBendDeg: { mu: 28, sigma: 10, w: 2.0 },
+    ankleAngleDeg: { mu: 92, sigma: 12, w: 2.0 },
+    pelvicTiltDeg: { mu: 15, sigma: 11, w: 1.6 },
+    lumbarBendDeg: { mu: 28, sigma: 10, w: 2.1 },
     thoracicBendDeg: { mu: 28, sigma: 11, w: 1.4 },
     trunkAngleDeg: { mu: 37, sigma: 10, w: 1.3 },
     reachRatio: { mu: 0.99, sigma: 0.08, w: 1.3 },
   },
   B: {
-    ankleAngleDeg: { mu: 124, sigma: 11, w: 3.0 },
+    ankleAngleDeg: { mu: 128, sigma: 12, w: 2.8 },
     pelvicTiltDeg: { mu: 13, sigma: 12, w: 1.5 },
     lumbarBendDeg: { mu: 26, sigma: 10, w: 1.7 },
     thoracicBendDeg: { mu: 28, sigma: 11, w: 1.2 },
@@ -326,15 +371,15 @@ const TYPE_PROFILES = {
     reachRatio: { mu: 0.90, sigma: 0.10, w: 0.9 },
   },
   C: {
-    ankleAngleDeg: { mu: 92, sigma: 9, w: 2.2 },
-    pelvicTiltDeg: { mu: -15, sigma: 10, w: 2.3 },
-    lumbarBendDeg: { mu: 24, sigma: 10, w: 1.9 },
+    ankleAngleDeg: { mu: 92, sigma: 12, w: 2.0 },
+    pelvicTiltDeg: { mu: -15, sigma: 10, w: 2.4 },
+    lumbarBendDeg: { mu: 24, sigma: 10, w: 2.0 },
     thoracicBendDeg: { mu: 26, sigma: 11, w: 1.5 },
-    trunkAngleDeg: { mu: 56, sigma: 11, w: 1.2 },
+    trunkAngleDeg: { mu: 54, sigma: 12, w: 1.2 },
     reachRatio: { mu: 0.80, sigma: 0.10, w: 1.1 },
   },
   D: {
-    ankleAngleDeg: { mu: 92, sigma: 9, w: 2.2 },
+    ankleAngleDeg: { mu: 92, sigma: 12, w: 2.0 },
     pelvicTiltDeg: { mu: 2, sigma: 9, w: 1.7 },
     lumbarBendDeg: { mu: 3, sigma: 7, w: 2.1 },
     thoracicBendDeg: { mu: 15, sigma: 10, w: 1.7 },
@@ -342,7 +387,7 @@ const TYPE_PROFILES = {
     reachRatio: { mu: 0.66, sigma: 0.12, w: 1.2 },
   },
   E: {
-    ankleAngleDeg: { mu: 92, sigma: 9, w: 2.2 },
+    ankleAngleDeg: { mu: 92, sigma: 12, w: 2.0 },
     pelvicTiltDeg: { mu: -12, sigma: 9, w: 2.1 },
     lumbarBendDeg: { mu: 4, sigma: 7, w: 2.0 },
     thoracicBendDeg: { mu: 52, sigma: 12, w: 2.3 },
@@ -350,7 +395,7 @@ const TYPE_PROFILES = {
     reachRatio: { mu: 0.81, sigma: 0.08, w: 1.3 },
   },
   F: {
-    ankleAngleDeg: { mu: 92, sigma: 9, w: 2.2 },
+    ankleAngleDeg: { mu: 92, sigma: 12, w: 2.0 },
     pelvicTiltDeg: { mu: 16, sigma: 10, w: 2.0 },
     lumbarBendDeg: { mu: 4, sigma: 7, w: 2.2 },
     thoracicBendDeg: { mu: 52, sigma: 12, w: 2.3 },
@@ -358,7 +403,7 @@ const TYPE_PROFILES = {
     reachRatio: { mu: 0.98, sigma: 0.08, w: 1.6 },
   },
   G: {
-    ankleAngleDeg: { mu: 124, sigma: 11, w: 3.0 },
+    ankleAngleDeg: { mu: 128, sigma: 12, w: 2.8 },
     pelvicTiltDeg: { mu: -14, sigma: 10, w: 2.0 },
     lumbarBendDeg: { mu: 3, sigma: 7, w: 1.9 },
     thoracicBendDeg: { mu: 16, sigma: 11, w: 1.3 },
@@ -366,7 +411,7 @@ const TYPE_PROFILES = {
     reachRatio: { mu: 0.66, sigma: 0.12, w: 1.1 },
   },
   H: {
-    ankleAngleDeg: { mu: 92, sigma: 9, w: 2.2 },
+    ankleAngleDeg: { mu: 92, sigma: 12, w: 2.0 },
     pelvicTiltDeg: { mu: 30, sigma: 13, w: 1.8 },
     lumbarBendDeg: { mu: -15, sigma: 8, w: 3.2 },
     thoracicBendDeg: { mu: 12, sigma: 11, w: 1.4 },
@@ -388,9 +433,10 @@ const FEATURE_KEYS = [
  * 依據六維生物力學指標進行 Type A–H 分類，回傳最佳判定、信心度與完整排名
  */
 export function classifySitAndReach(metrics) {
-  if (!metrics) return null;
+  if (!metrics || metrics.postureValid === false) return null;
 
-  const isCalfTight = metrics.ankleAngleDeg >= 109;
+  // 平滑連續小腿緊繃機率：<= 108° 為 0，>= 124° 為 1（徹底消除 109° 懸崖誤判）
+  const calfTightProb = clamp((metrics.ankleAngleDeg - 108) / 16, 0, 1);
   const isLordotic = metrics.lumbarBendDeg <= -5.5;
   const isPosteriorPelvis = metrics.pelvicTiltDeg <= -5;
 
@@ -405,7 +451,6 @@ export function classifySitAndReach(metrics) {
       const { mu, sigma, w } = prof[key];
       const val = metrics[key];
       const z = (val - mu) / sigma;
-      // 柔和截斷單一特徵極端值，避免單點誤差完全摧毀合理候選
       const clampedSq = Math.min(z * z, 9.0);
       weightedSqDist += w * clampedSq;
       totalWeight += w;
@@ -413,12 +458,12 @@ export function classifySitAndReach(metrics) {
 
     let energy = weightedSqDist / totalWeight;
 
-    // 臨床硬性區辨加權（符合 Kendall 定義之決定性特徵）
+    // 臨床平滑區辨加權（符合 Kendall 定義之決定性特徵）
     const isPlantarType = code === 'B' || code === 'G';
-    if (isCalfTight && !isPlantarType) {
-      energy += 1.65;
-    } else if (!isCalfTight && isPlantarType) {
-      energy += 1.65;
+    if (isPlantarType) {
+      energy += 1.45 * (1 - calfTightProb);
+    } else {
+      energy += 1.45 * calfTightProb;
     }
 
     if (isLordotic && code === 'H') {
@@ -429,7 +474,7 @@ export function classifySitAndReach(metrics) {
       energy += 2.2;
     }
 
-    // Type F 必須能明顯前伸接近/觸及腳尖且骨盆未嚴重後傾
+    // Type F 必須明顯前伸接近/觸及腳尖且骨盆未嚴重後傾
     if (code === 'F' && (metrics.reachRatio < 0.85 || isPosteriorPelvis)) {
       energy += 1.1;
     }
@@ -442,7 +487,7 @@ export function classifySitAndReach(metrics) {
   }
 
   // Softmax 轉為直覺信心度百分比
-  const temperature = 0.42;
+  const temperature = 0.45;
   const minEnergy = Math.min(...Object.values(rawEnergies));
   const expScores = {};
   let expSum = 0;
@@ -463,9 +508,8 @@ export function classifySitAndReach(metrics) {
   const primary = rankings[0];
   const secondary = rankings[1];
 
-  // 即時肌群狀態評估（直接反映當前量測數據）
   const liveMuscleAssessment = {
-    calves: metrics.ankleAngleDeg >= 109 ? '緊繃（足背屈受限）' : '正常',
+    calves: metrics.ankleAngleDeg >= CALF_TIGHT_THRESHOLD_DEG ? '緊繃（足背屈受限）' : '正常',
     hamstrings:
       metrics.pelvicTiltDeg <= -6
         ? '緊繃（骨盆後傾）'
@@ -498,8 +542,6 @@ export function classifySitAndReach(metrics) {
 
 /**
  * 時間平滑濾波器（Temporal Smoother）
- * 在即時鏡頭串流中對指標進行指數移動平均（EMA），
- * 避免畫面微震造成分類結果頻繁閃爍。
  */
 export class TemporalSmoother {
   constructor({ alpha = 0.35, minStableFrames = 5 } = {}) {
@@ -517,7 +559,10 @@ export class TemporalSmoother {
   }
 
   update(rawMetrics) {
-    if (!rawMetrics) return null;
+    if (!rawMetrics || rawMetrics.postureValid === false) {
+      this.reset();
+      return null;
+    }
 
     if (!this.smoothedMetrics) {
       this.smoothedMetrics = { ...rawMetrics };
@@ -538,6 +583,8 @@ export class TemporalSmoother {
     }
 
     const result = classifySitAndReach(this.smoothedMetrics);
+    if (!result) return null;
+
     if (result.type === this.lastType) {
       this.stableCount++;
     } else {
