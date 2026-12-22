@@ -58,7 +58,7 @@
             <div id="stagePlaceholder" class="stage-placeholder">
               <div class="placeholder-icon" aria-hidden="true">📷</div>
               <h2>開啟手機後置鏡頭或匯入側面照片</h2>
-              <p>請讓受測者穿合身衣著、雙腿水平伸直採 90° 純側面長坐前屈（建議手機橫向拍攝以獲得最佳背部解析度）。</p>
+              <p>請讓受測者穿合身衣著、採 90° 純側面長坐前屈（面向左或面向右皆可，建議手機橫向拍攝以獲得最佳背部解析度）。</p>
               <div class="privacy-note">
                 🔒 所有影像僅於您的手機本機運算，絕不上傳雲端或保留病患個資
               </div>
@@ -69,7 +69,7 @@
           </div>
 
           <div id="refineTip" class="refine-tip hidden">
-            ✋ 微調模式：可直接用手指拖曳畫面上的彩色圓點微調位置，系統立即重算 Type A–H
+            ✋ 9 點精簡標點：拖曳「肩 / 髖 / 踝 / 腳尖 / 指尖」與背部 4 點「上背・中背・上腰・下腰」即時重算（朝左照片可點「⇄ 左右翻轉」）
           </div>
 
           <!-- 主控按鈕列 -->
@@ -91,6 +91,9 @@
             </button>
             <button type="button" id="btnManualMode" class="btn btn-ghost hidden">
               ✏️ 手動標點
+            </button>
+            <button type="button" id="btnFlipTemplate" class="btn btn-ghost hidden">
+              ⇄ 左右翻轉
             </button>
             <button type="button" id="btnFlipCam" class="btn btn-secondary" disabled>
               🔄 切換鏡頭
