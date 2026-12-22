@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0b1120" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="description" content="坐姿體前屈（Long-Sitting Toe-Touch Test）手機三步驟 Type A–H 判定輔助工具：穩定自動拍照、9 點精簡微調、一鍵計算判定，100% 裝置本機運算。" />
+  <meta name="description" content="坐姿體前屈（Long-Sitting Toe-Touch Test）手機三步驟 Type A–H 判定輔助工具：穩定自動拍照、縮放放大鏡微調 9 節點、一鍵計算判定，100% 本機運算。" />
   <meta
     http-equiv="Content-Security-Policy"
     content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; connect-src 'self' https://cdn.jsdelivr.net https://storage.googleapis.com blob: data:; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; object-src 'none'; base-uri 'self';"
@@ -15,7 +15,7 @@
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
   <link rel="apple-touch-icon" href="./icons/icon.svg" />
-  <link rel="stylesheet" href="./css/styles.css?v=4" />
+  <link rel="stylesheet" href="./css/styles.css?v=5" />
 </head>
 <body>
   <header class="app-header">
@@ -53,7 +53,7 @@
 
   <main class="main-container">
     <!-- 分頁一：三步驟引導評估流程 -->
-    <section data-panel="assess" class="panel">
+    <section data-panel="assess" class="panel" id="assessPanel" data-current-step="capture">
       <!-- 三步驟進度條 -->
       <ol class="stepper" aria-label="評估步驟">
         <li class="step-item active" data-step-indicator="capture">
@@ -62,11 +62,11 @@
         </li>
         <li class="step-item" data-step-indicator="refine">
           <span class="step-num">2</span>
-          <span class="step-label">確認／微調 9 點</span>
+          <span class="step-label">微調 9 點</span>
         </li>
         <li class="step-item" data-step-indicator="result">
           <span class="step-num">3</span>
-          <span class="step-label">Type 判定結果</span>
+          <span class="step-label">Type 結果</span>
         </li>
       </ol>
 
@@ -88,7 +88,7 @@
             <div id="stagePlaceholder" class="stage-placeholder">
               <div class="placeholder-icon" aria-hidden="true">📷</div>
               <h2>步驟 1：啟動鏡頭自動拍照，或匯入照片</h2>
-              <p>啟動鏡頭對準 90° 純側面受測者（朝左或朝右皆可），畫面穩定 1.2 秒即會自動拍照進入節點確認。</p>
+              <p>啟動鏡頭對準 90° 純側面受測者（朝左或朝右皆可），畫面穩定 1.2 秒即會自動拍照進入節點微調。</p>
               <div class="privacy-note">
                 🔒 所有影像僅於本機運算，絕不上傳雲端或保留病患個資
               </div>
@@ -110,13 +110,24 @@
             <div id="warningStack" class="warning-stack" aria-live="polite"></div>
           </div>
 
-          <!-- 步驟 2 提示條 -->
-          <div id="refineTip" class="refine-tip hidden">
-            ✋ <strong>步驟 2</strong>：請檢查 9 個節點（肩・髖・踝・腳尖・指尖 ＋ 背部 4 點），有需要可直接拖曳調整，完成後點下方「確認節點並計算 Type」
+          <!-- 步驟 2 專屬相片縮放工具列 -->
+          <div id="zoomToolbar" class="zoom-toolbar hidden" aria-label="相片縮放工具">
+            <button type="button" id="btnZoomFocus" class="zoom-btn zoom-focus">🎯 聚焦人物</button>
+            <div class="zoom-stepper">
+              <button type="button" id="btnZoomOut" class="zoom-btn" aria-label="縮小相片">－</button>
+              <span id="zoomLevelText" class="zoom-level">1.0x</span>
+              <button type="button" id="btnZoomIn" class="zoom-btn" aria-label="放大相片">＋</button>
+            </div>
+            <button type="button" id="btnZoomReset" class="zoom-btn">1x 全圖</button>
           </div>
 
-          <!-- 依步驟自動切換的極簡控制區 -->
-          <div class="controls-area">
+          <!-- 步驟 2 精簡提示條 -->
+          <div id="refineTip" class="refine-tip hidden">
+            ✋ 雙指捏合或按上方「＋」可放大 4.5x；按住圓點會彈出 <strong>2.8x 放大鏡</strong> 精準對齊
+          </div>
+
+          <!-- 依步驟切換的控制區（步驟 2 底部 Sticky 永不消失） -->
+          <div id="controlsArea" class="controls-area">
             <!-- 步驟 1 控制鍵（待命 / 鏡頭預覽） -->
             <div id="controlsCapture" class="controls-group">
               <div class="controls-row primary-row">
@@ -162,10 +173,10 @@
                   ⇄ 左右翻轉
                 </button>
                 <button type="button" id="btnResetPoints" class="btn btn-ghost hidden">
-                  ↺ 重設 AI 點
+                  ↺ 重設點
                 </button>
                 <label class="btn btn-ghost file-btn">
-                  🖼️ 換照片
+                  🖼️ 換圖
                   <input type="file" id="photoInputRefine" accept="image/*" hidden />
                 </label>
               </div>
@@ -198,8 +209,8 @@
           </div>
 
           <div id="stepGuideRefine" class="result-empty hidden">
-            <h3>步驟 2：檢視並微調 9 個節點</h3>
-            <p>請確認照片上的 <strong>肩、髖、踝、腳尖、指尖</strong> 與背部 4 點（<strong>上背・中背・上腰・下腰</strong>）是否準確。確認無誤（或調整完畢）後，點擊<strong>「✅ 確認節點並計算 Type」</strong>即可產生判定報告。</p>
+            <h3>步驟 2：放大檢視並微調 9 個節點</h3>
+            <p>可用雙指或上方縮放鍵放大相片並拖曳空白處平移；拖曳任一彩色圓點時會自動彈出 <strong>2.8x 十字準星放大鏡</strong>。確認無誤後點<strong>「✅ 確認節點並計算 Type」</strong>。</p>
           </div>
 
           <div id="resultContent" class="result-content hidden">
@@ -258,6 +269,6 @@
     </p>
   </footer>
 
-  <script type="module" src="./js/app.js?v=4"></script>
+  <script type="module" src="./js/app.js?v=5"></script>
 </body>
 </html>

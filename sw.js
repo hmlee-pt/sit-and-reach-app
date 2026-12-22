@@ -2,18 +2,19 @@
  * 輕量離線快取 Service Worker（僅快取靜態應用外殼，絕不快取任何病患影像）
  */
 
-const CACHE_NAME = 'sit-and-reach-v4-1';
+const CACHE_NAME = 'sit-and-reach-v5';
 const CORE_ASSETS = [
   './',
   './index.html',
   './manifest.json',
-  './css/styles.css?v=4',
+  './css/styles.css?v=5',
   './icons/icon.svg',
-  './js/app.js?v=4',
+  './js/app.js?v=5',
   './js/classifier.js',
   './js/contour.js',
   './js/renderer.js',
   './js/types-data.js',
+  './js/viewport.js',
 ];
 
 self.addEventListener('install', (event) => {
@@ -36,7 +37,6 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
-  // 僅針對同源靜態資源套用網路優先＋離線備援策略，不攔截 CDN 模型或 blob
   if (url.origin !== self.location.origin) return;
 
   event.respondWith(

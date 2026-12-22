@@ -25,6 +25,15 @@ import {
   TemporalSmoother,
 } from '../js/classifier.js';
 import { extractDorsalContour, buildFallbackTrunkPoints } from '../js/contour.js';
+import {
+  createDefaultView,
+  clampView,
+  imageToViewport,
+  viewportToImage,
+  zoomAtViewportPoint,
+  panViewByViewportDelta,
+  computeSubjectFocusView,
+} from '../js/viewport.js';
 import { TYPE_ORDER, TYPES_DATA } from '../js/types-data.js';
 
 function buildSyntheticPose({
@@ -646,6 +655,60 @@ export function runAllTests() {
     // 確認不會重複連拍
     const sAfter = tracker.update({ joints: stablePose, valid: true, nowMs: 3200 });
     assert(sAfter.shouldCapture === false, '觸發後不應重複連拍');
+  });
+
+  // 16. v5 新增：縮放與平移座標正逆轉換零漂移
+  test('v5 相片縮放座標正逆轉換：2.5x 縮放與平移後誤差 < 1e-6 且不超出影像邊界', () => {
+    const view = clampView({ zoom: 2.5, cx: 0.62, cy: 0.44 });
+    const imgPt = { x: 0.71, y: 0.52 };
+    const vp = imageToViewport(imgPt, view);
+    const back = viewportToImage(vp, view);
+    assert(
+      Math.abs(back.x - imgPt.x) < 1e-6 && Math.abs(back.y - imgPt.y) < 1e-6,
+      '縮放正逆轉換出現座標漂移'
+    );
+
+    // 過度平移應被安全限制於邊界內（不露出黑邊）
+    const panned = panViewByViewportDelta(view, 5.0, -5.0);
+    const half = 0.5 / panned.zoom;
+    assert(panned.cx >= half - 1e-6 && panned.cy <= 1 - half + 1e-6, '平移未正確限制於影像邊界內');
+  });
+
+  // 17. v5 新增：雙指捏合焦點縮放不跑位
+  test('v5 雙指捏合焦點縮放：放大前後焦點對應之原圖位置保持鎖定', () => {
+    const startView = createDefaultView();
+    const anchor = { x: 0.72, y: 0.38 };
+    const beforeImg = viewportToImage(anchor, startView);
+    const zoomed = zoomAtViewportPoint(startView, 3.0, anchor.x, anchor.y);
+    const afterImg = viewportToImage(anchor, zoomed);
+    assert(
+      Math.abs(afterImg.x - beforeImg.x) < 1e-5 && Math.abs(afterImg.y - beforeImg.y) < 1e-5,
+      '雙指焦點縮放後原圖焦點跑位'
+    );
+  });
+
+  // 18. v5 新增：自動聚焦受測者（針對直式照片中僅佔中央區域的受測者自動放大）
+  test('v5 自動聚焦受測者：直式畫面中央受測者自動放大聚焦且完整包含 9 點', () => {
+    const joints = {
+      shoulder: { x: 0.46, y: 0.50 },
+      hip: { x: 0.30, y: 0.61 },
+      ankle: { x: 0.72, y: 0.62 },
+      footIndex: { x: 0.76, y: 0.56 },
+      index: { x: 0.79, y: 0.55 },
+    };
+    const trunkPoints = {
+      lowLumbar: { x: 0.28, y: 0.58 },
+      upperLumbar: { x: 0.31, y: 0.55 },
+      midBack: { x: 0.36, y: 0.52 },
+      upperBack: { x: 0.42, y: 0.49 },
+    };
+    const focused = computeSubjectFocusView(joints, trunkPoints);
+    assert(focused.zoom > 1.2, `預期自動聚焦倍率 > 1.2x，實得 ${focused.zoom.toFixed(2)}x`);
+    // 確認所有 9 點均落在視口安全區內 (0.05..0.95)
+    for (const pt of [...Object.values(joints), ...Object.values(trunkPoints)]) {
+      const vp = imageToViewport(pt, focused);
+      assert(vp.x > 0.05 && vp.x < 0.95 && vp.y > 0.05 && vp.y < 0.95, '自動聚焦裁切掉受測者節點');
+    }
   });
 
   const passedCount = results.filter((r) => r.passed).length;

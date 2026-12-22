@@ -266,7 +266,7 @@ body {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  overflow: hidden;
+  overflow: visible;
   margin-bottom: 14px;
 }
 
@@ -274,7 +274,9 @@ body {
   position: relative;
   width: 100%;
   background: #020617;
-  min-height: 260px;
+  min-height: 230px;
+  border-radius: var(--radius) var(--radius) 0 0;
+  overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -291,9 +293,19 @@ body {
 #stageCanvas {
   display: block;
   width: 100%;
-  max-height: 62dvh;
+  max-height: 54dvh;
   object-fit: contain;
-  touch-action: none; /* 防止拖曳控制點時觸發手機捲動 */
+  touch-action: pan-y; /* 1x 預設允許自然上下捲動，不卡死手機畫面 */
+}
+
+#stageCanvas.is-zoomed {
+  touch-action: none; /* 放大狀態下允許單指自由平移 */
+  cursor: grab;
+}
+
+/* 步驟 2 精簡畫布高度，讓縮放條與確認按鈕一併呈現於單一手機螢幕內 */
+#assessPanel[data-current-step="refine"] #stageCanvas {
+  max-height: 46dvh;
 }
 
 .stage-placeholder {
@@ -436,6 +448,55 @@ body {
   border: 1px solid rgba(148, 163, 184, 0.35);
 }
 
+/* 步驟 2 縮放工具列 */
+.zoom-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 8px 10px;
+  background: #0f172a;
+  border-top: 1px solid var(--border);
+}
+
+.zoom-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.zoom-btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  border-radius: 9px;
+  padding: 6px 11px;
+  font-size: 0.82rem;
+  font-weight: 700;
+  cursor: pointer;
+  min-height: 34px;
+}
+
+.zoom-btn.zoom-focus {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(56, 189, 248, 0.14);
+  color: #bae6fd;
+}
+
+.zoom-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.zoom-level {
+  min-width: 42px;
+  text-align: center;
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--primary);
+}
+
 .refine-tip {
   padding: 9px 14px;
   background: rgba(56, 189, 248, 0.14);
@@ -449,6 +510,17 @@ body {
   padding: 12px;
   border-top: 1px solid var(--border);
   background: var(--surface);
+  border-radius: 0 0 var(--radius) var(--radius);
+}
+
+/* 步驟 2 底部固定確認列，確保手機任何高度都看得到「確認節點並計算 Type」 */
+.controls-area.sticky-bottom {
+  position: sticky;
+  bottom: 0;
+  z-index: 30;
+  background: rgba(17, 24, 39, 0.96);
+  backdrop-filter: blur(10px);
+  box-shadow: 0 -6px 20px rgba(0, 0, 0, 0.45);
 }
 
 .controls-group {
