@@ -1,36 +1,32 @@
 /**
- * Canvas 視覺疊加層繪製與本機 PNG 評估圖卡匯出模組
- * - 內建相容 iOS 15 與舊版瀏覽器之圓角矩形繪製（不依賴原生 ctx.roundRect）
- * - 支援 iOS / Android 原生系統分享一鍵存入相簿（Web Share API），桌機自動降級為檔案下載
- * - 支援定格微調與純手動標點模式（完整可拖曳關鍵點）
+ * Canvas 視覺疊加層繪製與本機 PNG 評估圖卡匯出模組（v3）
+ * - 精簡為 9 個清晰標點：肩、髖、踝、腳尖、指尖 ＋ 肩髖之間 4 個背部點（上背、中背、上腰、下腰）
+ * - 忽略膝關節伸直度，圖卡改顯示「軀幹前屈角」
+ * - 內建相容 iOS 15 之圓角繪製與 Web Share API 一鍵存相簿
  */
 
 import { CALF_TIGHT_THRESHOLD_DEG } from './classifier.js';
 
 const HANDLE_LABELS = {
-  sacrum: '薦骨',
-  lumbar: '腰椎',
-  thoracic: '胸椎',
-  cervical: '頸胸',
   shoulder: '肩',
+  upperBack: '上背',
+  midBack: '中背',
+  upperLumbar: '上腰',
+  lowLumbar: '下腰',
   hip: '髖',
-  knee: '膝',
   ankle: '踝',
-  heel: '足跟',
   footIndex: '腳尖',
   handTip: '指尖',
 };
 
 const HANDLE_COLORS = {
-  sacrum: '#f59e0b',
-  lumbar: '#ec4899',
-  thoracic: '#38bdf8',
-  cervical: '#a855f7',
   shoulder: '#94a3b8',
+  upperBack: '#a855f7',
+  midBack: '#38bdf8',
+  upperLumbar: '#ec4899',
+  lowLumbar: '#f59e0b',
   hip: '#fb923c',
-  knee: '#cbd5e1',
   ankle: '#34d399',
-  heel: '#14b8a6',
   footIndex: '#22c55e',
   handTip: '#eab308',
 };
@@ -39,9 +35,6 @@ function toPx(pt, w, h) {
   return { x: pt.x * w, y: pt.y * h };
 }
 
-/**
- * 跨瀏覽器安全圓角矩形路徑（相容 iOS 15 / 舊版平板 Safari）
- */
 export function drawRoundRectPath(ctx, x, y, width, height, radius) {
   const r = Math.min(radius, width / 2, height / 2);
   ctx.beginPath();
@@ -53,9 +46,6 @@ export function drawRoundRectPath(ctx, x, y, width, height, radius) {
   ctx.closePath();
 }
 
-/**
- * 繪製側面拍攝引導參考線
- */
 export function drawGuideOverlay(ctx, w, h) {
   ctx.save();
   const floorY = h * 0.78;
@@ -75,13 +65,10 @@ export function drawGuideOverlay(ctx, w, h) {
   ctx.font = `600 ${fontSize}px system-ui, -apple-system, sans-serif`;
   ctx.fillStyle = 'rgba(226, 232, 240, 0.8)';
   ctx.textAlign = 'center';
-  ctx.fillText('請保持 90° 純側面全身入鏡，雙腿水平伸直貼於參考線', w * 0.5, floorY + fontSize * 1.45);
+  ctx.fillText('請保持 90° 純側面全身入鏡，雙腿水平朝左或朝右', w * 0.5, floorY + fontSize * 1.45);
   ctx.restore();
 }
 
-/**
- * 繪製平滑三次貝茲樣條
- */
 function drawSmoothSpline(ctx, pts, color, lineWidth) {
   if (!pts || pts.length < 2) return;
   ctx.save();
@@ -111,17 +98,13 @@ function drawSmoothSpline(ctx, pts, color, lineWidth) {
   ctx.restore();
 }
 
-/**
- * 在畫布上繪製完整生物力學分析疊加層
- */
 export function drawAnalysisOverlay(ctx, w, h, state) {
   const {
     joints,
     contourPoints,
-    controlPoints,
+    trunkPoints,
     result,
     interactive = false,
-    manualAllJoints = false,
     activeHandleKey = null,
     showGuide = false,
   } = state;
@@ -149,59 +132,43 @@ export function drawAnalysisOverlay(ctx, w, h, state) {
     ctx.stroke();
   };
 
-  const kneeWarn = metrics && metrics.kneeAngleDeg < 160;
   const calfTight = metrics && metrics.ankleAngleDeg >= CALF_TIGHT_THRESHOLD_DEG;
   const hamstringTight = metrics && metrics.pelvicTiltDeg <= -6;
 
-  // 腿部與足部
-  drawBone(joints.hip, joints.knee, hamstringTight ? '#f59e0b' : 'rgba(226,232,240,0.85)');
-  drawBone(joints.knee, joints.ankle, kneeWarn ? '#fb7185' : 'rgba(226,232,240,0.85)');
-  drawBone(
-    joints.heel || joints.ankle,
-    joints.footIndex,
-    calfTight ? '#fb7185' : '#22c55e',
-    4.2 * scale
-  );
-  if (joints.heel) {
-    drawBone(joints.ankle, joints.heel, calfTight ? '#fb7185' : '#22c55e', 2.8 * scale);
-  }
+  // 下肢基準線：直接連接「髖 → 踝」（不顯示或檢核膝蓋），以及「踝 → 腳尖」
+  drawBone(joints.hip, joints.ankle, hamstringTight ? '#f59e0b' : 'rgba(226,232,240,0.85)');
+  drawBone(joints.ankle, joints.footIndex, calfTight ? '#fb7185' : '#22c55e', 4.2 * scale);
 
-  // 軀幹中軸（虛線）
+  // 軀幹中軸虛線（髖 → 肩）
   ctx.save();
   ctx.setLineDash([5 * scale, 5 * scale]);
-  drawBone(joints.hip, joints.shoulder, 'rgba(148,163,184,0.55)', 2 * scale);
+  drawBone(joints.hip, joints.shoulder, 'rgba(148,163,184,0.45)', 2 * scale);
   ctx.restore();
 
-  // 手臂
-  drawBone(joints.shoulder, joints.elbow, 'rgba(148,163,184,0.8)', 2.8 * scale);
-  drawBone(joints.elbow, joints.wrist, 'rgba(148,163,184,0.8)', 2.8 * scale);
-  if (joints.index) {
-    drawBone(joints.wrist || joints.shoulder, joints.index, '#eab308', 2.8 * scale);
+  // 手臂連線（肩 → 指尖）
+  const handTip = joints.index || joints.wrist;
+  if (handTip) {
+    drawBone(joints.shoulder, handTip, '#eab308', 2.8 * scale);
   }
 
-  // 關鍵關節點
-  const jointList = [
-    joints.shoulder,
-    joints.elbow,
-    joints.wrist,
-    joints.hip,
-    joints.knee,
-    joints.ankle,
-    joints.footIndex,
-  ].filter(Boolean);
-
-  for (const j of jointList) {
-    const p = toPx(j, w, h);
-    ctx.fillStyle = '#0f172a';
-    ctx.strokeStyle = '#e2e8f0';
-    ctx.lineWidth = 2 * scale;
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, 4.2 * scale, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
+  // 核心關節點（非互動模式）
+  if (!interactive) {
+    const coreList = [joints.shoulder, joints.hip, joints.ankle, joints.footIndex, handTip].filter(
+      Boolean
+    );
+    for (const j of coreList) {
+      const p = toPx(j, w, h);
+      ctx.fillStyle = '#0f172a';
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.lineWidth = 2 * scale;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 4.2 * scale, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
   }
 
-  // 背部外輪廓曲線
+  // 背部 4 點曲度色帶
   const lumbarColor = !metrics
     ? '#38bdf8'
     : metrics.lumbarBendDeg <= -5.5
@@ -216,15 +183,22 @@ export function drawAnalysisOverlay(ctx, w, h, state) {
       ? '#38bdf8'
       : '#22c55e';
 
-  if (interactive && controlPoints) {
-    const pS = toPx(controlPoints.sacrum, w, h);
-    const pL = toPx(controlPoints.lumbar, w, h);
-    const pT = toPx(controlPoints.thoracic, w, h);
-    const pC = toPx(controlPoints.cervical, w, h);
+  if (interactive && trunkPoints) {
+    const p0 = toPx(trunkPoints.lowLumbar, w, h);
+    const p1 = toPx(trunkPoints.upperLumbar, w, h);
+    const p2 = toPx(trunkPoints.midBack, w, h);
+    const p3 = toPx(trunkPoints.upperBack, w, h);
 
-    drawSmoothSpline(ctx, [pS, pL, pT, pC], 'rgba(15, 23, 42, 0.75)', 9 * scale);
-    drawSmoothSpline(ctx, [pS, pL, pT], lumbarColor, 5 * scale);
-    drawSmoothSpline(ctx, [pL, pT, pC], thoracicColor, 4.2 * scale);
+    // 淡虛線連結 髖↔下腰 與 上背↔肩，強化整體視覺對應
+    ctx.save();
+    ctx.setLineDash([4 * scale, 4 * scale]);
+    drawBone(joints.hip, trunkPoints.lowLumbar, 'rgba(248, 250, 252, 0.35)', 1.8 * scale);
+    drawBone(trunkPoints.upperBack, joints.shoulder, 'rgba(248, 250, 252, 0.35)', 1.8 * scale);
+    ctx.restore();
+
+    drawSmoothSpline(ctx, [p0, p1, p2, p3], 'rgba(15, 23, 42, 0.75)', 9 * scale);
+    drawSmoothSpline(ctx, [p0, p1, p2], lumbarColor, 5 * scale);
+    drawSmoothSpline(ctx, [p1, p2, p3], thoracicColor, 4.4 * scale);
   } else if (contourPoints && contourPoints.length >= 6) {
     const pxPts = contourPoints.map((p) => toPx(p, w, h));
     const splitIdx = Math.floor(pxPts.length * 0.56);
@@ -263,8 +237,8 @@ export function drawAnalysisOverlay(ctx, w, h, state) {
       calfTight ? 'rgba(225, 29, 72, 0.9)' : 'rgba(15, 23, 42, 0.8)'
     );
 
-    if (controlPoints?.lumbar) {
-      const lumPx = toPx(controlPoints.lumbar, w, h);
+    if (trunkPoints?.upperLumbar) {
+      const lumPx = toPx(trunkPoints.upperLumbar, w, h);
       const lumText =
         metrics.lumbarBendDeg <= -5.5
           ? `腰椎前凸 ${Math.round(metrics.lumbarBendDeg)}°`
@@ -282,9 +256,9 @@ export function drawAnalysisOverlay(ctx, w, h, state) {
     }
   }
 
-  // 定格微調／手動標點控制手柄
-  if (interactive && controlPoints) {
-    const handles = getInteractiveHandles(controlPoints, joints, manualAllJoints);
+  // 精簡 9 個觸控手柄（3 關節 + 4 軀幹背部點 + 腳尖 + 指尖）
+  if (interactive && trunkPoints) {
+    const handles = getInteractiveHandles(trunkPoints, joints);
     const r = Math.max(10, 11 * scale);
     const fontSize = Math.max(11, Math.round(11.5 * scale));
 
@@ -325,33 +299,26 @@ export function drawAnalysisOverlay(ctx, w, h, state) {
 }
 
 /**
- * 統一定格微調／純手動標點之可拖曳控制點集合
+ * 統一 9 個精簡互動控制點：
+ * 關節/端點（5）：肩、髖、踝、腳尖、指尖
+ * 軀幹背部（4）：上背、中背、上腰、下腰
  */
-export function getInteractiveHandles(controlPoints, joints, manualAllJoints = false) {
+export function getInteractiveHandles(trunkPoints, joints) {
   const handles = {};
-  if (controlPoints) {
-    handles.sacrum = controlPoints.sacrum;
-    handles.lumbar = controlPoints.lumbar;
-    handles.thoracic = controlPoints.thoracic;
-    handles.cervical = controlPoints.cervical;
+  if (joints?.shoulder) handles.shoulder = joints.shoulder;
+  if (trunkPoints) {
+    handles.upperBack = trunkPoints.upperBack;
+    handles.midBack = trunkPoints.midBack;
+    handles.upperLumbar = trunkPoints.upperLumbar;
+    handles.lowLumbar = trunkPoints.lowLumbar;
   }
-  if (manualAllJoints && joints) {
-    if (joints.shoulder) handles.shoulder = joints.shoulder;
-    if (joints.hip) handles.hip = joints.hip;
-    if (joints.knee) handles.knee = joints.knee;
-    if (joints.ankle) handles.ankle = joints.ankle;
-    if (joints.heel) handles.heel = joints.heel;
-  }
+  if (joints?.hip) handles.hip = joints.hip;
+  if (joints?.ankle) handles.ankle = joints.ankle;
   if (joints?.footIndex) handles.footIndex = joints.footIndex;
   if (joints?.index || joints?.wrist) handles.handTip = joints.index || joints.wrist;
   return handles;
 }
 
-/**
- * 本機合成完整 PNG 評估報告圖卡：
- * - 手機支援 Web Share API (files) 時（iOS Safari 15+ / Android Chrome）可直接叫出原生分享存進相簿
- * - 桌機或不支援檔案分享時自動降級為瀏覽器本機下載
- */
 export async function exportReportPng({ sourceCanvas, result }) {
   if (!sourceCanvas || !result) return { method: 'none' };
 
@@ -435,11 +402,11 @@ export async function exportReportPng({ sourceCanvas, result }) {
   const m = result.metrics;
   const metricCells = [
     ['踝關節角度', `${Math.round(m.ankleAngleDeg)}°`],
-    ['骨盆/薦骨傾角', `${m.pelvicTiltDeg >= 0 ? '+' : ''}${Math.round(m.pelvicTiltDeg)}°`],
+    ['骨盆／下腰傾角', `${m.pelvicTiltDeg >= 0 ? '+' : ''}${Math.round(m.pelvicTiltDeg)}°`],
     ['腰椎曲度', `${m.lumbarBendDeg >= 0 ? '+' : ''}${Math.round(m.lumbarBendDeg)}°`],
     ['胸椎曲度', `${m.thoracicBendDeg >= 0 ? '+' : ''}${Math.round(m.thoracicBendDeg)}°`],
     ['指尖到達比', `${Math.round(m.reachRatio * 100)}%`],
-    ['膝關節伸直', `${Math.round(m.kneeAngleDeg)}°`],
+    ['軀幹前屈角', `${Math.round(m.trunkAngleDeg)}°`],
   ];
 
   const colW = (outW - 72 - 20 * 2) / 3;
@@ -481,7 +448,6 @@ export async function exportReportPng({ sourceCanvas, result }) {
   ).padStart(2, '0')}`;
   const fileName = `sit-and-reach-Type${result.type}-${fileStamp}.png`;
 
-  // 優先在行動觸控裝置嘗試原生 Web Share API（iOS Safari 可一鍵「儲存影像」進相簿）
   const isTouchMobile =
     typeof navigator !== 'undefined' &&
     typeof window !== 'undefined' &&
@@ -499,14 +465,12 @@ export async function exportReportPng({ sourceCanvas, result }) {
         return { method: 'share' };
       }
     } catch (err) {
-      // 使用者主動取消分享表單時不視為錯誤，亦不再重複下載
       if (err?.name === 'AbortError') {
         return { method: 'cancelled' };
       }
     }
   }
 
-  // 標準瀏覽器本機下載備援
   const link = document.createElement('a');
   link.download = fileName;
   if (blob) {

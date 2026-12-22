@@ -2,7 +2,7 @@
  * 輕量離線快取 Service Worker（僅快取靜態應用外殼，絕不快取任何病患影像）
  */
 
-const CACHE_NAME = 'sit-and-reach-v2';
+const CACHE_NAME = 'sit-and-reach-v3';
 const CORE_ASSETS = [
   './',
   './index.html',
