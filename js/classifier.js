@@ -1,15 +1,16 @@
 /**
- * 坐姿體前屈（Type A–H）核心生物力學特徵提取與分類引擎（v3）
+ * 坐姿體前屈（Type A–H）核心生物力學特徵提取與分類引擎（v4）
  * 純函式設計，100% 於手機瀏覽器本機運算，零網路請求。
  *
- * v3 更新重點：
- * 1. 簡化關節依賴：僅需肩、髖、踝、腳尖、指尖，完全忽略膝關節是否伸直。
- * 2. 軀幹背部統一以肩髖之間 4 個背部節點（下腰、上腰、中背、上背）計算骨盆傾角、腰椎曲度與胸椎曲度。
- * 3. 小腿基準軸改由「髖 → 踝」建立，同時支援自動模式（足跟→腳尖）與手動 9 點模式（踝→腳尖）精準校準。
- * 4. 完整支援朝右（+1）與朝左（-1）雙向鏡像分辨與水平雙腿防呆。
+ * v4 更新重點：
+ * 1. 新增 suggestAutoRotationDeg()：偵測旋轉 ±90° 照片並算出精準轉正方向（讓肩朝上、雙腿水平）。
+ * 2. 新增 refineDistalLandmarks()：針對指尖內縮（跑到前臂/手肘）與踝／腳尖縮短進行解剖＋遮罩邊界校準。
+ * 3. 新增 StabilityCaptureTracker：即時鏡頭畫面穩定約 1.2 秒自動觸發拍照。
+ * 4. 維持精簡 9 點（肩、髖、踝、腳尖、指尖 ＋ 背部 4 點）、完全忽略膝蓋伸直與朝左／朝右雙向分辨。
  */
 
 import { TYPE_ORDER, TYPES_DATA } from './types-data.js';
+import { sampleMaskBilinear } from './contour.js';
 
 export const LANDMARK = {
   LEFT_EAR: 7,
@@ -20,6 +21,8 @@ export const LANDMARK = {
   RIGHT_ELBOW: 14,
   LEFT_WRIST: 15,
   RIGHT_WRIST: 16,
+  LEFT_PINKY: 17,
+  RIGHT_PINKY: 18,
   LEFT_INDEX: 19,
   RIGHT_INDEX: 20,
   LEFT_HIP: 23,
@@ -37,11 +40,8 @@ export const LANDMARK = {
 const RAD_TO_DEG = 180 / Math.PI;
 const DEG_TO_RAD = Math.PI / 180;
 
-// 自動偵測（MediaPipe 足跟→腳尖）固有解剖斜角偏移校正
 export const HEEL_TOE_ANATOMICAL_OFFSET_DEG = 16;
-// 踝關節→腳尖（無足跟，含手動 9 點模式）之解剖偏移校正
 export const ANKLE_TOE_OFFSET_DEG = 6;
-// 明確小腿緊繃（蹠屈）之校正後踝角參考門檻
 export const CALF_TIGHT_THRESHOLD_DEG = 116;
 
 function clamp(val, min, max) {
@@ -69,6 +69,27 @@ export function signedFlexionTurnDeg(ax, ay, bx, by) {
   const dot = ax * bx + ay * by;
   const cross = -(ax * by - ay * bx);
   return Math.atan2(cross, dot) * RAD_TO_DEG;
+}
+
+/**
+ * 判斷匯入照片是否旋轉了 ±90°（雙腿垂直），並回傳建議的順時針旋轉角度（0 / 90 / 270）
+ * 旋轉後保證肩部在雙腿上方、地板在下方、雙腿呈水平長坐方向。
+ */
+export function suggestAutoRotationDeg(joints, aspectRatio = 1) {
+  if (!joints?.hip || !joints?.ankle || !joints?.shoulder) return 0;
+  const legDx = (joints.ankle.x - joints.hip.x) * aspectRatio;
+  const legDy = joints.ankle.y - joints.hip.y;
+  const legLen = Math.hypot(legDx, legDy);
+  if (legLen < 0.05) return 0;
+
+  const angleFromHorizontalDeg = Math.atan2(Math.abs(legDy), Math.abs(legDx)) * RAD_TO_DEG;
+  if (angleFromHorizontalDeg <= 50) return 0;
+
+  // 雙腿呈垂直方向，依肩相對於髖的水平方向決定轉 90°（順時針）或 270°（逆時針 90°）
+  // 旋轉 +90°（順時針）後，新肩 y 相對於髖為 +(shoulder.x - hip.x)；要讓肩在上方（y 較小）：
+  // 若肩目前在髖左側（trunkDx < 0）-> 順時針 90°；若肩在髖右側（trunkDx > 0）-> 逆時針 90°（即 270°）
+  const trunkDx = (joints.shoulder.x - joints.hip.x) * aspectRatio;
+  return trunkDx >= 0 ? 270 : 90;
 }
 
 /**
@@ -105,6 +126,7 @@ export function selectProfileSide(landmarks) {
     shoulder: pick(LANDMARK.LEFT_SHOULDER, LANDMARK.RIGHT_SHOULDER),
     elbow: pick(LANDMARK.LEFT_ELBOW, LANDMARK.RIGHT_ELBOW),
     wrist: pick(LANDMARK.LEFT_WRIST, LANDMARK.RIGHT_WRIST),
+    pinky: pick(LANDMARK.LEFT_PINKY, LANDMARK.RIGHT_PINKY),
     index: pick(LANDMARK.LEFT_INDEX, LANDMARK.RIGHT_INDEX),
     hip: pick(LANDMARK.LEFT_HIP, LANDMARK.RIGHT_HIP),
     ankle: pick(LANDMARK.LEFT_ANKLE, LANDMARK.RIGHT_ANKLE),
@@ -112,14 +134,12 @@ export function selectProfileSide(landmarks) {
     footIndex: pick(LANDMARK.LEFT_FOOT_INDEX, LANDMARK.RIGHT_FOOT_INDEX),
   };
 
-  // 核心關節僅檢核肩、髖、踝、腳尖（忽略膝關節）
   const coreJoints = [joints.shoulder, joints.hip, joints.ankle, joints.footIndex];
   const minVisibility = Math.min(...coreJoints.map((j) => j?.visibility ?? 1));
   const outOfFrame = coreJoints.some(
     (j) => !j || j.x < 0.01 || j.x > 0.99 || j.y < 0.01 || j.y > 0.99
   );
 
-  // 自動偵測受測者面向（+1 臉朝右，-1 臉朝左）
   const dxFoot = joints.ankle.x - joints.hip.x;
   const dxToe = joints.footIndex.x - joints.hip.x;
   const facingDir = (Math.abs(dxFoot) > 0.04 ? dxFoot : dxToe) >= 0 ? 1 : -1;
@@ -134,8 +154,275 @@ export function selectProfileSide(landmarks) {
 }
 
 /**
- * 正規化 4 個軀幹背部節點格式（支援新命名 lowLumbar/upperLumbar/midBack/upperBack 與舊命名）
+ * 末端關節解剖防內縮與遮罩邊界校準（解決指尖縮到前臂、踝縮到小腿肚、腳尖回縮問題）
+ * @param {Array} landmarks - MediaPipe 33 關鍵點
+ * @param {object} profile - selectProfileSide() 回傳物件
+ * @param {object} [options] - { maskData, maskWidth, maskHeight, aspectRatio }
  */
+export function refineDistalLandmarks(landmarks, profile, options = {}) {
+  if (!profile?.joints || !Array.isArray(landmarks) || landmarks.length < 33) {
+    return profile;
+  }
+
+  const { maskData = null, maskWidth = 0, maskHeight = 0, aspectRatio = 1 } = options;
+  const facingDir = profile.facingDir;
+  const joints = { ...profile.joints };
+  const toIso = (p) => ({ x: p.x * aspectRatio, y: p.y });
+
+  const shoulder = joints.shoulder;
+  const hip = joints.hip;
+  if (!shoulder || !hip) return profile;
+
+  const shIso = toIso(shoulder);
+  const hipIso = toIso(hip);
+
+  // 1. 指尖防內縮校準：結合左右手可見度、食指/小指與手肘→手腕延長線，絕不讓指尖落在手腕後方
+  const armCandidates = [];
+  const collectArm = (eIdx, wIdx, iIdx, pIdx) => {
+    const e = landmarks[eIdx];
+    const w = landmarks[wIdx];
+    const ind = landmarks[iIdx];
+    const pnk = landmarks[pIdx];
+    if (!w || (w.visibility ?? 1) < 0.3) return;
+
+    const wIso = toIso(w);
+    const wReach = (wIso.x - shIso.x) * facingDir;
+    const armDistW = Math.hypot(wIso.x - shIso.x, wIso.y - shIso.y);
+
+    // 候選 A：前臂延伸估算指尖（手腕沿手肘→手腕方向外推 32%）
+    let extTip = null;
+    if (e && (e.visibility ?? 1) >= 0.3) {
+      const eIso = toIso(e);
+      const foreLen = Math.hypot(wIso.x - eIso.x, wIso.y - eIso.y);
+      if (foreLen > 0.03) {
+        const dx = w.x - e.x;
+        const dy = w.y - e.y;
+        extTip = {
+          x: clamp(w.x + 0.32 * dx, 0.01, 0.99),
+          y: clamp(w.y + 0.32 * dy, 0.01, 0.99),
+          visibility: w.visibility ?? 0.9,
+        };
+      }
+    }
+
+    // 候選 B：MediaPipe 食指 / 小指（僅在未內縮至手腕後方時採用）
+    for (const tip of [ind, pnk]) {
+      if (!tip || (tip.visibility ?? 1) < 0.35) continue;
+      const tIso = toIso(tip);
+      const tDistFromSh = Math.hypot(tIso.x - shIso.x, tIso.y - shIso.y);
+      const tDistFromW = Math.hypot(tIso.x - wIso.x, tIso.y - wIso.y);
+      // 合法指尖必須比手腕更遠離肩膀，且距離手腕不超過合理手掌長度
+      if (tDistFromSh >= armDistW * 0.97 && tDistFromW <= Math.max(0.18, armDistW * 0.45)) {
+        armCandidates.push({
+          pt: { ...tip },
+          score: (tIso.x - shIso.x) * facingDir + tDistFromSh * 0.35,
+        });
+      }
+    }
+
+    if (extTip) {
+      const exIso = toIso(extTip);
+      armCandidates.push({
+        pt: extTip,
+        score: (exIso.x - shIso.x) * facingDir + Math.hypot(exIso.x - shIso.x, exIso.y - shIso.y) * 0.35,
+      });
+    } else if (wReach > 0) {
+      armCandidates.push({
+        pt: { ...w },
+        score: wReach,
+      });
+    }
+  };
+
+  collectArm(LANDMARK.LEFT_ELBOW, LANDMARK.LEFT_WRIST, LANDMARK.LEFT_INDEX, LANDMARK.LEFT_PINKY);
+  collectArm(LANDMARK.RIGHT_ELBOW, LANDMARK.RIGHT_WRIST, LANDMARK.RIGHT_INDEX, LANDMARK.RIGHT_PINKY);
+
+  if (armCandidates.length > 0) {
+    armCandidates.sort((a, b) => b.score - a.score);
+    joints.index = armCandidates[0].pt;
+  }
+
+  // 2. 雙側踝／腳尖交叉擇優（避免單側花紋褲子造成腳踝嚴重縮回小腿中段）
+  const lAnk = landmarks[LANDMARK.LEFT_ANKLE];
+  const rAnk = landmarks[LANDMARK.RIGHT_ANKLE];
+  const lToe = landmarks[LANDMARK.LEFT_FOOT_INDEX];
+  const rToe = landmarks[LANDMARK.RIGHT_FOOT_INDEX];
+  const lHeel = landmarks[LANDMARK.LEFT_HEEL];
+  const rHeel = landmarks[LANDMARK.RIGHT_HEEL];
+
+  const legSpan = (ank) => (ank ? (toIso(ank).x - hipIso.x) * facingDir : -Infinity);
+  const lSpan = lAnk && (lAnk.visibility ?? 1) >= 0.4 ? legSpan(lAnk) : -Infinity;
+  const rSpan = rAnk && (rAnk.visibility ?? 1) >= 0.4 ? legSpan(rAnk) : -Infinity;
+
+  // 若另一側腳踝更完整延伸且高度相近（未抬腳），採用更遠端合理的腳踝與足部組合
+  if (
+    lAnk &&
+    rAnk &&
+    Math.abs(lAnk.y - rAnk.y) < 0.08 &&
+    Math.abs(lSpan - rSpan) > 0.04
+  ) {
+    if (lSpan > rSpan && lToe && (lToe.visibility ?? 1) >= 0.35) {
+      joints.ankle = { ...lAnk };
+      joints.footIndex = { ...lToe };
+      if (lHeel) joints.heel = { ...lHeel };
+    } else if (rSpan > lSpan && rToe && (rToe.visibility ?? 1) >= 0.35) {
+      joints.ankle = { ...rAnk };
+      joints.footIndex = { ...rToe };
+      if (rHeel) joints.heel = { ...rHeel };
+    }
+  }
+
+  // 3. 若有水平人物遮罩，檢查踝關節是否異常縮回小腿肚（僅在腿呈水平時執行安全外推）
+  if (maskData && maskWidth >= 8 && maskHeight >= 8 && joints.ankle && joints.footIndex) {
+    const ankIso = toIso(joints.ankle);
+    const legDx = (ankIso.x - hipIso.x) * facingDir;
+    const legDy = ankIso.y - hipIso.y;
+    const legLen = Math.hypot(legDx, legDy);
+    const isHoriz = legLen > 0.08 && Math.abs(Math.atan2(legDy, legDx) * RAD_TO_DEG) <= 28;
+
+    if (isHoriz) {
+      // 沿髖→踝方向往腳底外側掃描遮罩，尋找真實足底邊界
+      const ux = (ankIso.x - hipIso.x) / legLen;
+      const uy = (ankIso.y - hipIso.y) / legLen;
+      let lastInsideDist = 0;
+      let consecutiveOut = 0;
+      const maxExtend = legLen * 0.45;
+      const steps = 28;
+
+      for (let s = 1; s <= steps; s++) {
+        const d = (s / steps) * maxExtend;
+        const px = (ankIso.x + d * ux) / aspectRatio;
+        const py = ankIso.y + d * uy;
+        const prob = sampleMaskBilinear(maskData, maskWidth, maskHeight, px, py);
+        if (prob >= 0.45) {
+          lastInsideDist = d;
+          consecutiveOut = 0;
+        } else {
+          consecutiveOut++;
+          if (consecutiveOut >= 2) break;
+        }
+      }
+
+      // 若真實腳底在踝關節外側超過腿長 15%（代表踝關節明顯縮在小腿上），溫和校正前移
+      const footThicknessReserve = legLen * 0.07;
+      if (lastInsideDist > legLen * 0.16) {
+        const shift = Math.min(lastInsideDist - footThicknessReserve, legLen * 0.25);
+        if (shift > 0.01) {
+          const dNormX = (shift * ux) / aspectRatio;
+          const dNormY = shift * uy;
+          joints.ankle = {
+            ...joints.ankle,
+            x: clamp(joints.ankle.x + dNormX, 0.01, 0.99),
+            y: clamp(joints.ankle.y + dNormY, 0.01, 0.99),
+          };
+          joints.footIndex = {
+            ...joints.footIndex,
+            x: clamp(joints.footIndex.x + dNormX, 0.01, 0.99),
+            y: clamp(joints.footIndex.y + dNormY, 0.01, 0.99),
+          };
+          if (joints.heel) {
+            joints.heel = {
+              ...joints.heel,
+              x: clamp(joints.heel.x + dNormX, 0.01, 0.99),
+              y: clamp(joints.heel.y + dNormY, 0.01, 0.99),
+            };
+          }
+        }
+      }
+    }
+  }
+
+  // 4. 腳尖防內縮檢查：若腳尖落在腳踝後方或與腳踝重疊，推至腳踝正上方合理位置
+  if (joints.ankle && joints.footIndex) {
+    const aIso = toIso(joints.ankle);
+    const fIso = toIso(joints.footIndex);
+    const legLen = Math.hypot(aIso.x - hipIso.x, aIso.y - hipIso.y) || 0.3;
+    const footDist = Math.hypot(fIso.x - aIso.x, fIso.y - aIso.y);
+    const footBackward = (fIso.x - aIso.x) * facingDir < -legLen * 0.06;
+
+    if (footDist < legLen * 0.04 || footBackward) {
+      joints.footIndex = {
+        ...joints.footIndex,
+        x: clamp(joints.ankle.x + (facingDir * legLen * 0.04) / aspectRatio, 0.01, 0.99),
+        y: clamp(joints.ankle.y - legLen * 0.18, 0.01, 0.99),
+      };
+    }
+  }
+
+  return {
+    ...profile,
+    joints,
+  };
+}
+
+/**
+ * 畫面穩定度自動拍照追蹤器（步驟 ① 專用）
+ * 當受測者完整入鏡、雙腿水平且關鍵關節連續穩定達 holdMs（預設 1200ms），自動觸發拍照。
+ */
+export class StabilityCaptureTracker {
+  constructor({ holdMs = 1200, maxJitter = 0.018 } = {}) {
+    this.holdMs = holdMs;
+    this.maxJitter = maxJitter;
+    this.anchorPoints = null;
+    this.stableStartMs = null;
+    this.captured = false;
+  }
+
+  reset() {
+    this.anchorPoints = null;
+    this.stableStartMs = null;
+    this.captured = false;
+  }
+
+  /**
+   * @param {{ joints: object, valid: boolean, nowMs: number }} input
+   * @returns {{ progress: number, shouldCapture: boolean, jitter: number }}
+   */
+  update({ joints, valid, nowMs }) {
+    if (!valid || !joints?.shoulder || !joints?.hip || !joints?.ankle || !joints?.footIndex) {
+      this.anchorPoints = null;
+      this.stableStartMs = null;
+      return { progress: 0, shouldCapture: false, jitter: Infinity };
+    }
+
+    const curr = [joints.shoulder, joints.hip, joints.ankle, joints.footIndex];
+
+    if (!this.anchorPoints) {
+      this.anchorPoints = curr.map((p) => ({ x: p.x, y: p.y }));
+      this.stableStartMs = nowMs;
+      return { progress: 0, shouldCapture: false, jitter: 0 };
+    }
+
+    let sumDist = 0;
+    for (let i = 0; i < curr.length; i++) {
+      sumDist += Math.hypot(curr[i].x - this.anchorPoints[i].x, curr[i].y - this.anchorPoints[i].y);
+    }
+    const avgJitter = sumDist / curr.length;
+
+    if (avgJitter > this.maxJitter) {
+      // 畫面仍有明顯晃動，重設穩定基準點
+      this.anchorPoints = curr.map((p) => ({ x: p.x, y: p.y }));
+      this.stableStartMs = nowMs;
+      return { progress: 0, shouldCapture: false, jitter: avgJitter };
+    }
+
+    // 緩慢滑動基準點以允許極微小呼吸起伏
+    for (let i = 0; i < curr.length; i++) {
+      this.anchorPoints[i].x = this.anchorPoints[i].x * 0.85 + curr[i].x * 0.15;
+      this.anchorPoints[i].y = this.anchorPoints[i].y * 0.85 + curr[i].y * 0.15;
+    }
+
+    const elapsed = Math.max(0, nowMs - this.stableStartMs);
+    const progress = clamp(elapsed / this.holdMs, 0, 1);
+    const shouldCapture = !this.captured && elapsed >= this.holdMs;
+    if (shouldCapture) {
+      this.captured = true;
+    }
+
+    return { progress, shouldCapture, jitter: avgJitter };
+  }
+}
+
 function normalizeTrunkPoints(pts) {
   if (!pts) return null;
   const p0 = pts.lowLumbar || pts.sacrum;
@@ -148,12 +435,6 @@ function normalizeTrunkPoints(pts) {
 
 /**
  * 提取六項標準化生物力學指標（完全忽略膝關節是否伸直）
- * @param {object} params
- * @param {object} params.joints - 需包含 shoulder, hip, ankle, footIndex（可選 heel, index, wrist, elbow）
- * @param {number} params.facingDir - +1 朝右，-1 朝左
- * @param {object|null} params.trunkPoints - { lowLumbar, upperLumbar, midBack, upperBack }（或舊版 spineControlPoints）
- * @param {number} [params.aspectRatio=1] - 畫面寬高比 width / height
- * @param {boolean} [params.isManualPoints=false] - 手動 9 點模式（僅有踝→腳尖，不含足跟）
  */
 export function extractBiomechanicalMetrics({
   joints,
@@ -171,9 +452,8 @@ export function extractBiomechanicalMetrics({
   const hIso = toIso(joints.hip);
   const aIso = toIso(joints.ankle);
 
-  // 以「髖 → 踝」建立水平腿軸基準線（忽略膝蓋角度）
   const rawLegDx = (aIso.x - hIso.x) * facingDir;
-  const rawLegDy = -(aIso.y - hIso.y); // +Y 向上
+  const rawLegDy = -(aIso.y - hIso.y);
   const legLength = Math.hypot(rawLegDx, rawLegDy);
   if (legLength < 0.05) return null;
 
@@ -185,7 +465,6 @@ export function extractBiomechanicalMetrics({
   const cosT = Math.cos(-clampedTiltRad);
   const sinT = Math.sin(-clampedTiltRad);
 
-  // 病患局部座標：原點=髖、+X=沿腿朝踝/腳尖、+Y=垂直地板向上、長度以髖-踝長歸一化
   const toLocal = (p) => {
     const iso = toIso(p);
     const x0 = (iso.x - hIso.x) * facingDir;
@@ -209,7 +488,6 @@ export function extractBiomechanicalMetrics({
   const indexFinger =
     joints.index && (joints.index.visibility ?? 1) > 0.35 ? toLocal(joints.index) : null;
 
-  // (1) 踝關節背屈／蹠屈角度（以 踝→髖 為小腿軸，忽略膝蓋）
   const legBackX = hip.x - ankle.x;
   const legBackY = hip.y - ankle.y;
 
@@ -224,7 +502,6 @@ export function extractBiomechanicalMetrics({
     );
     ankleAngleDeg = clamp(rawAnkleAngleDeg - HEEL_TOE_ANATOMICAL_OFFSET_DEG, 60, 175);
   } else {
-    // 僅以「踝 → 腳尖」計算（手動 9 點模式或足跟遮擋）
     rawAnkleAngleDeg = angleBetweenDeg(
       legBackX,
       legBackY,
@@ -234,12 +511,11 @@ export function extractBiomechanicalMetrics({
     ankleAngleDeg = clamp(rawAnkleAngleDeg - ANKLE_TOE_OFFSET_DEG, 60, 175);
   }
 
-  // (2) 指尖距腳尖比例（reachRatio >= 0.92 表示可碰觸或超過腳尖）
   let handTip = indexFinger;
   if (!handTip && wrist && elbow) {
     handTip = {
-      x: wrist.x + 0.28 * (wrist.x - elbow.x),
-      y: wrist.y + 0.28 * (wrist.y - elbow.y),
+      x: wrist.x + 0.32 * (wrist.x - elbow.x),
+      y: wrist.y + 0.32 * (wrist.y - elbow.y),
     };
   } else if (!handTip && wrist) {
     handTip = wrist;
@@ -247,11 +523,8 @@ export function extractBiomechanicalMetrics({
 
   const targetFootX = Math.max(0.5, footIndex.x);
   const reachRatio = handTip ? handTip.x / targetFootX : 0;
-
-  // (3) 整體軀幹前屈角度（hip->shoulder 與水平腿軸 +X 夾角：小=深彎，大=直立）
   const trunkAngleDeg = Math.atan2(shoulder.y - hip.y, shoulder.x - hip.x) * RAD_TO_DEG;
 
-  // (4) 肩髖之間 4 個背部節點曲度分析（下腰 P0 -> 上腰 P1 -> 中背 P2 -> 上背 P3）
   const normTrunk = normalizeTrunkPoints(trunkPoints || spineControlPoints);
   let pelvicTiltDeg = 0;
   let lumbarBendDeg = 0;
@@ -260,18 +533,13 @@ export function extractBiomechanicalMetrics({
 
   if (normTrunk) {
     hasSpineContour = true;
-    const P0 = toLocal(normTrunk.p0); // 下腰
-    const P1 = toLocal(normTrunk.p1); // 上腰
-    const P2 = toLocal(normTrunk.p2); // 中背
-    const P3 = toLocal(normTrunk.p3); // 上背
+    const P0 = toLocal(normTrunk.p0);
+    const P1 = toLocal(normTrunk.p1);
+    const P2 = toLocal(normTrunk.p2);
+    const P3 = toLocal(normTrunk.p3);
 
-    // 骨盆／下腰傾角：P0->P1 與垂直向上 (+Y) 之夾角
     pelvicTiltDeg = Math.atan2(P1.x - P0.x, P1.y - P0.y) * RAD_TO_DEG;
-
-    // 下背（腰椎）彎曲角：P0->P1 轉至 P1->P2 之有號前屈角
     lumbarBendDeg = signedFlexionTurnDeg(P1.x - P0.x, P1.y - P0.y, P2.x - P1.x, P2.y - P1.y);
-
-    // 上背（胸椎）彎曲角：P1->P2 轉至 P2->P3 之有號前屈角
     thoracicBendDeg = signedFlexionTurnDeg(P2.x - P1.x, P2.y - P1.y, P3.x - P2.x, P3.y - P2.y);
   } else {
     pelvicTiltDeg = clamp(72 - trunkAngleDeg, -25, 25);
@@ -279,7 +547,6 @@ export function extractBiomechanicalMetrics({
     thoracicBendDeg = trunkAngleDeg < 60 ? 24 : 16;
   }
 
-  // 防呆警告（已依需求移除膝蓋彎曲檢查）
   const warnings = [];
   let postureValid = true;
   let invalidReason = null;
@@ -290,28 +557,28 @@ export function extractBiomechanicalMetrics({
     warnings.push({
       code: 'NOT_HORIZONTAL_LEGS',
       severity: 'warn',
-      message: `偵測到雙腿呈傾斜／垂直方向（${Math.round(phoneTiltDeg)}°），可能為照片旋轉 90° 或站姿；請點「⟳ 旋轉 90°」使雙腿水平朝左或朝右`,
+      message: `偵測到雙腿呈傾斜／垂直方向（${Math.round(phoneTiltDeg)}°）；請點「⟳ 旋轉 90°」使雙腿水平朝左或朝右`,
     });
   } else {
     if (Math.abs(phoneTiltDeg) > 12) {
       warnings.push({
         code: 'PHONE_TILT',
         severity: 'info',
-        message: `手機鏡頭略微傾斜（${Math.round(phoneTiltDeg)}°），建議保持水平拍攝`,
+        message: `畫面略微傾斜（${Math.round(phoneTiltDeg)}°），建議保持水平拍攝`,
       });
     }
     if (trunkAngleDeg > 98) {
       warnings.push({
         code: 'NOT_BENT_YET',
         severity: 'info',
-        message: '受測者軀幹向後傾，請先請受測者向前伸展至最大舒適幅度再判讀',
+        message: '受測者軀幹尚未前傾，請先請受測者向前伸展至最大幅度',
       });
     }
     if (!hasSpineContour) {
       warnings.push({
         code: 'NO_CONTOUR',
         severity: 'warn',
-        message: '背部輪廓訊號較弱，建議點「定格微調」或「手動標點」調整背部 4 點',
+        message: '背部輪廓訊號較弱，建議微調背部 4 點後再確認計算',
       });
     }
   }

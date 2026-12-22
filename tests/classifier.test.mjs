@@ -16,7 +16,10 @@ import {
   LANDMARK,
   HEEL_TOE_ANATOMICAL_OFFSET_DEG,
   ANKLE_TOE_OFFSET_DEG,
+  suggestAutoRotationDeg,
   selectProfileSide,
+  refineDistalLandmarks,
+  StabilityCaptureTracker,
   extractBiomechanicalMetrics,
   classifySitAndReach,
   TemporalSmoother,
@@ -542,6 +545,107 @@ export function runAllTests() {
     assert(extractDorsalContour({ maskData: null }) === null);
     const fb = buildFallbackTrunkPoints({ x: 0.3, y: 0.7 }, { x: 0.5, y: 0.4 }, 1, 16 / 9);
     assert(fb.lowLumbar && fb.upperLumbar && fb.midBack && fb.upperBack);
+  });
+
+  // 13. v4 新增：自動偵測 ±90° 旋轉方向（確保肩朝上、雙腿水平）
+  test('v4 自動轉正 90°：精準判別水平（0°）、左側地板（270°）與右側地板（90°）', () => {
+    // 正常水平長坐
+    assert(
+      suggestAutoRotationDeg(
+        { hip: { x: 0.3, y: 0.75 }, ankle: { x: 0.75, y: 0.75 }, shoulder: { x: 0.45, y: 0.45 } },
+        16 / 9
+      ) === 0,
+      '正常水平坐姿應回傳 0°'
+    );
+    // 左側垂直地墊（肩在髖右側、腳朝下，同實測截圖）=> 應逆時針轉 90°（270°）
+    assert(
+      suggestAutoRotationDeg(
+        { hip: { x: 0.31, y: 0.37 }, ankle: { x: 0.32, y: 0.58 }, shoulder: { x: 0.6, y: 0.4 } },
+        9 / 16
+      ) === 270,
+      '左側垂直地墊應回傳 270°'
+    );
+    // 右側垂直地墊（肩在髖左側、腳朝下）=> 應順時針轉 90°（90°）
+    assert(
+      suggestAutoRotationDeg(
+        { hip: { x: 0.7, y: 0.37 }, ankle: { x: 0.69, y: 0.58 }, shoulder: { x: 0.4, y: 0.4 } },
+        9 / 16
+      ) === 90,
+      '右側垂直地墊應回傳 90°'
+    );
+  });
+
+  // 14. v4 新增：末端關節防內縮校準（指尖誤縮至手肘/前臂、腳尖誤縮至腳踝後方）
+  test('v4 末端關節防內縮校準：自動修正縮回前臂的指尖與縮回腳踝後方的腳尖', () => {
+    const c = CANONICAL_CASES[0];
+    const { landmarks } = buildSyntheticPose({ ...c, facingDir: 1, aspectRatio: 16 / 9 });
+    const trueWrist = { ...landmarks[LANDMARK.LEFT_WRIST] };
+    // 故意把食指拉回手肘附近（模擬 lite 模型誤縮）
+    landmarks[LANDMARK.LEFT_INDEX] = {
+      ...landmarks[LANDMARK.LEFT_ELBOW],
+      visibility: 0.9,
+    };
+    landmarks[LANDMARK.LEFT_PINKY] = {
+      ...landmarks[LANDMARK.LEFT_ELBOW],
+      visibility: 0.9,
+    };
+    // 故意把腳尖縮回腳踝後方
+    landmarks[LANDMARK.LEFT_FOOT_INDEX] = {
+      x: landmarks[LANDMARK.LEFT_ANKLE].x - 0.08,
+      y: landmarks[LANDMARK.LEFT_ANKLE].y,
+      visibility: 0.9,
+    };
+
+    const rawProfile = selectProfileSide(landmarks);
+    const refined = refineDistalLandmarks(landmarks, rawProfile, { aspectRatio: 16 / 9 });
+
+    assert(
+      refined.joints.index.x > trueWrist.x,
+      `修正後指尖 x(${refined.joints.index.x.toFixed(3)}) 應位於手腕 x(${trueWrist.x.toFixed(3)}) 前方`
+    );
+    assert(
+      refined.joints.footIndex.x >= refined.joints.ankle.x &&
+        refined.joints.footIndex.y < refined.joints.ankle.y,
+      '修正後腳尖應位於腳踝前上方而非腳踝後方'
+    );
+  });
+
+  // 15. v4 新增：畫面穩定 1.2 秒自動拍照偵測器
+  test('v4 穩定自動拍照追蹤器：穩定滿 1200ms 觸發拍照、晃動立即歸零重計', () => {
+    const tracker = new StabilityCaptureTracker({ holdMs: 1200, maxJitter: 0.018 });
+    const baseJoints = {
+      shoulder: { x: 0.45, y: 0.42 },
+      hip: { x: 0.28, y: 0.76 },
+      ankle: { x: 0.76, y: 0.76 },
+      footIndex: { x: 0.78, y: 0.60 },
+    };
+
+    const s0 = tracker.update({ joints: baseJoints, valid: true, nowMs: 1000 });
+    assert(s0.progress === 0 && s0.shouldCapture === false);
+
+    const sMid = tracker.update({
+      joints: { ...baseJoints, shoulder: { x: 0.452, y: 0.421 } },
+      valid: true,
+      nowMs: 1600,
+    });
+    assert(sMid.progress >= 0.49 && sMid.progress <= 0.51 && sMid.shouldCapture === false);
+
+    // 突然大幅晃動 => 歸零重計
+    const sShake = tracker.update({
+      joints: { ...baseJoints, shoulder: { x: 0.56, y: 0.42 } },
+      valid: true,
+      nowMs: 1800,
+    });
+    assert(sShake.progress === 0 && sShake.shouldCapture === false, '晃動時應重設進度為 0');
+
+    // 重新穩定滿 1200ms => 觸發自動拍照
+    const stablePose = { ...baseJoints, shoulder: { x: 0.561, y: 0.42 } };
+    const sDone = tracker.update({ joints: stablePose, valid: true, nowMs: 3050 });
+    assert(sDone.progress === 1 && sDone.shouldCapture === true, '穩定滿 1.2 秒應觸發自動拍照');
+
+    // 確認不會重複連拍
+    const sAfter = tracker.update({ joints: stablePose, valid: true, nowMs: 3200 });
+    assert(sAfter.shouldCapture === false, '觸發後不應重複連拍');
   });
 
   const passedCount = results.filter((r) => r.passed).length;

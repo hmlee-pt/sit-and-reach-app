@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0b1120" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="description" content="坐姿體前屈（Long-Sitting Toe-Touch Test）手機即時 Type A–H 肌群長度判定輔助工具，100% 裝置本機運算，影像不上傳。" />
+  <meta name="description" content="坐姿體前屈（Long-Sitting Toe-Touch Test）手機三步驟 Type A–H 判定輔助工具：穩定自動拍照、9 點精簡微調、一鍵計算判定，100% 裝置本機運算。" />
   <meta
     http-equiv="Content-Security-Policy"
     content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; connect-src 'self' https://cdn.jsdelivr.net https://storage.googleapis.com blob: data:; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; object-src 'none'; base-uri 'self';"
@@ -15,26 +15,36 @@
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
   <link rel="apple-touch-icon" href="./icons/icon.svg" />
-  <link rel="stylesheet" href="./css/styles.css" />
+  <link rel="stylesheet" href="./css/styles.css?v=4" />
 </head>
 <body>
   <header class="app-header">
     <div class="brand">
       <div class="brand-icon" aria-hidden="true">A–H</div>
       <div>
-        <h1>坐姿體前屈即時判定</h1>
+        <h1>坐姿體前屈判定工具</h1>
         <p class="subtitle">Paravertebral &amp; Hamstring Assessment · 100% 本機端運算</p>
       </div>
     </div>
-    <div id="engineStatusBadge" class="status-pill" data-state="idle">
-      <span class="status-dot"></span>
-      <span id="engineStatusText">AI 引擎待命中</span>
+    <div class="header-tools">
+      <button
+        type="button"
+        id="btnModelTier"
+        class="model-pill"
+        title="切換 AI 姿勢辨識精度（Full 速度快且準確；Heavy 針對花紋衣著與末端關節最高精度）"
+      >
+        🎯 精度：標準 Full
+      </button>
+      <div id="engineStatusBadge" class="status-pill" data-state="idle">
+        <span class="status-dot"></span>
+        <span id="engineStatusText">AI 待命中</span>
+      </div>
     </div>
   </header>
 
   <nav class="tab-bar" role="tablist" aria-label="功能切換">
     <button type="button" class="tab-btn active" data-tab="assess" role="tab" aria-selected="true">
-      鏡頭即時評估
+      評估作業
     </button>
     <button type="button" class="tab-btn" data-tab="atlas" role="tab" aria-selected="false">
       Type A–H 臨床圖鑑
@@ -42,82 +52,154 @@
   </nav>
 
   <main class="main-container">
-    <!-- 分頁一：鏡頭即時評估與相簿分析 -->
+    <!-- 分頁一：三步驟引導評估流程 -->
     <section data-panel="assess" class="panel">
+      <!-- 三步驟進度條 -->
+      <ol class="stepper" aria-label="評估步驟">
+        <li class="step-item active" data-step-indicator="capture">
+          <span class="step-num">1</span>
+          <span class="step-label">穩定拍照</span>
+        </li>
+        <li class="step-item" data-step-indicator="refine">
+          <span class="step-num">2</span>
+          <span class="step-label">確認／微調 9 點</span>
+        </li>
+        <li class="step-item" data-step-indicator="result">
+          <span class="step-num">3</span>
+          <span class="step-label">Type 判定結果</span>
+        </li>
+      </ol>
+
       <div id="errorBanner" class="error-banner hidden" role="alert">
         <span id="errorText"></span>
       </div>
+      <div id="infoBanner" class="info-banner hidden" role="status">
+        <span id="infoText"></span>
+      </div>
 
       <div class="assess-layout">
-        <!-- 影像舞台 -->
+        <!-- 左／上方：影像與操作區 -->
         <div class="stage-card">
           <div class="stage-viewport">
             <video id="cameraVideo" playsinline muted autoplay class="hidden-video"></video>
             <canvas id="stageCanvas" width="960" height="540" aria-label="姿勢分析畫面"></canvas>
+            <div id="shutterFlash" class="shutter-flash" aria-hidden="true"></div>
 
             <div id="stagePlaceholder" class="stage-placeholder">
               <div class="placeholder-icon" aria-hidden="true">📷</div>
-              <h2>開啟手機後置鏡頭或匯入側面照片</h2>
-              <p>請讓受測者穿合身衣著、採 90° 純側面長坐前屈（面向左或面向右皆可，建議手機橫向拍攝以獲得最佳背部解析度）。</p>
+              <h2>步驟 1：啟動鏡頭自動拍照，或匯入照片</h2>
+              <p>啟動鏡頭對準 90° 純側面受測者（朝左或朝右皆可），畫面穩定 1.2 秒即會自動拍照進入節點確認。</p>
               <div class="privacy-note">
-                🔒 所有影像僅於您的手機本機運算，絕不上傳雲端或保留病患個資
+                🔒 所有影像僅於本機運算，絕不上傳雲端或保留病患個資
               </div>
             </div>
 
             <div id="facingBadge" class="floating-badge hidden">偵測面向：朝右 →</div>
+
+            <!-- 步驟 1 穩定自動拍照進度條 -->
+            <div id="stabilityHud" class="stability-hud hidden" aria-live="polite">
+              <div class="stability-row">
+                <span id="stabilityText">請對準純側面受測者並保持畫面穩定…</span>
+                <strong id="stabilityPct">0%</strong>
+              </div>
+              <div class="stability-track">
+                <div id="stabilityFill" class="stability-fill"></div>
+              </div>
+            </div>
+
             <div id="warningStack" class="warning-stack" aria-live="polite"></div>
           </div>
 
+          <!-- 步驟 2 提示條 -->
           <div id="refineTip" class="refine-tip hidden">
-            ✋ 9 點精簡標點：拖曳「肩 / 髖 / 踝 / 腳尖 / 指尖」與背部 4 點「上背・中背・上腰・下腰」即時重算（朝左照片可點「⇄ 左右翻轉」）
+            ✋ <strong>步驟 2</strong>：請檢查 9 個節點（肩・髖・踝・腳尖・指尖 ＋ 背部 4 點），有需要可直接拖曳調整，完成後點下方「確認節點並計算 Type」
           </div>
 
-          <!-- 主控按鈕列 -->
-          <div class="controls-bar">
-            <button type="button" id="btnStartCam" class="btn btn-primary">
-              ▶ 啟動鏡頭
-            </button>
-            <button type="button" id="btnStopCam" class="btn btn-danger hidden">
-              ■ 停止鏡頭
-            </button>
-            <button type="button" id="btnFreeze" class="btn btn-accent hidden" disabled>
-              📸 定格微調
-            </button>
-            <button type="button" id="btnResumeLive" class="btn btn-primary hidden">
-              ▶ 恢復即時
-            </button>
-            <button type="button" id="btnRotatePhoto" class="btn btn-secondary hidden">
-              ⟳ 旋轉 90°
-            </button>
-            <button type="button" id="btnManualMode" class="btn btn-ghost hidden">
-              ✏️ 手動標點
-            </button>
-            <button type="button" id="btnFlipTemplate" class="btn btn-ghost hidden">
-              ⇄ 左右翻轉
-            </button>
-            <button type="button" id="btnFlipCam" class="btn btn-secondary" disabled>
-              🔄 切換鏡頭
-            </button>
-            <label class="btn btn-secondary file-btn">
-              🖼️ 匯入照片
-              <input type="file" id="photoInput" accept="image/*" hidden />
-            </label>
-            <button type="button" id="btnToggleGuide" class="btn btn-ghost active">
-              📐 參考線
-            </button>
-            <button type="button" id="btnResetPoints" class="btn btn-ghost hidden">
-              ↺ 重設節點
-            </button>
-            <button type="button" id="btnExportPng" class="btn btn-success" disabled>
-              💾 儲存圖卡
-            </button>
+          <!-- 依步驟自動切換的極簡控制區 -->
+          <div class="controls-area">
+            <!-- 步驟 1 控制鍵（待命 / 鏡頭預覽） -->
+            <div id="controlsCapture" class="controls-group">
+              <div class="controls-row primary-row">
+                <button type="button" id="btnStartCam" class="btn btn-primary btn-lg">
+                  ▶ 啟動鏡頭（穩定自動拍照）
+                </button>
+                <button type="button" id="btnManualShot" class="btn btn-accent btn-lg hidden">
+                  📸 立即拍照
+                </button>
+                <label class="btn btn-secondary btn-lg file-btn">
+                  🖼️ 匯入照片
+                  <input type="file" id="photoInput" accept="image/*" hidden />
+                </label>
+              </div>
+              <div id="liveSubControls" class="controls-row secondary-row hidden">
+                <button type="button" id="btnFlipCam" class="btn btn-secondary">
+                  🔄 切換鏡頭
+                </button>
+                <button type="button" id="btnToggleGuide" class="btn btn-ghost active">
+                  📐 參考線
+                </button>
+                <button type="button" id="btnStopCam" class="btn btn-danger">
+                  ■ 停止鏡頭
+                </button>
+              </div>
+            </div>
+
+            <!-- 步驟 2 控制鍵（確認／微調 9 節點） -->
+            <div id="controlsRefine" class="controls-group hidden">
+              <div class="controls-row primary-row">
+                <button type="button" id="btnConfirmCompute" class="btn btn-success btn-lg">
+                  ✅ 確認節點並計算 Type
+                </button>
+              </div>
+              <div class="controls-row secondary-row">
+                <button type="button" id="btnRetake" class="btn btn-secondary">
+                  ↩ 重拍
+                </button>
+                <button type="button" id="btnRotatePhoto" class="btn btn-secondary">
+                  ⟳ 旋轉 90°
+                </button>
+                <button type="button" id="btnFlipTemplate" class="btn btn-secondary">
+                  ⇄ 左右翻轉
+                </button>
+                <button type="button" id="btnResetPoints" class="btn btn-ghost hidden">
+                  ↺ 重設 AI 點
+                </button>
+                <label class="btn btn-ghost file-btn">
+                  🖼️ 換照片
+                  <input type="file" id="photoInputRefine" accept="image/*" hidden />
+                </label>
+              </div>
+            </div>
+
+            <!-- 步驟 3 控制鍵（判定結果） -->
+            <div id="controlsResult" class="controls-group hidden">
+              <div class="controls-row primary-row">
+                <button type="button" id="btnExportPng" class="btn btn-success btn-lg">
+                  💾 儲存評估圖卡
+                </button>
+                <button type="button" id="btnBackToRefine" class="btn btn-secondary btn-lg">
+                  ✏️ 返回微調節點
+                </button>
+              </div>
+              <div class="controls-row secondary-row">
+                <button type="button" id="btnNextPatient" class="btn btn-primary">
+                  📷 拍攝下一位（清空畫面）
+                </button>
+              </div>
+            </div>
           </div>
         </div>
 
-        <!-- 即時判定儀表板 -->
+        <!-- 右／下方：流程引導卡 & 步驟 3 判定結果儀表板 -->
         <div class="result-card" aria-live="polite">
-          <div id="resultEmpty" class="result-empty">
-            啟動鏡頭或匯入照片後，此處將即時顯示 Type A–H 判定結果、受影響肌群與六項生物力學量測數據。
+          <div id="stepGuideCapture" class="result-empty">
+            <h3>步驟 1：拍攝或匯入側面姿勢</h3>
+            <p>開啟鏡頭後請讓受測者雙腿水平朝左或朝右，維持穩定約 <strong>1.2 秒</strong>系統即會自動拍照；匯入若為旋轉 90° 的照片也會自動轉正。</p>
+          </div>
+
+          <div id="stepGuideRefine" class="result-empty hidden">
+            <h3>步驟 2：檢視並微調 9 個節點</h3>
+            <p>請確認照片上的 <strong>肩、髖、踝、腳尖、指尖</strong> 與背部 4 點（<strong>上背・中背・上腰・下腰</strong>）是否準確。確認無誤（或調整完畢）後，點擊<strong>「✅ 確認節點並計算 Type」</strong>即可產生判定報告。</p>
           </div>
 
           <div id="resultContent" class="result-content hidden">
@@ -152,7 +234,7 @@
             <h3 class="section-subtitle">肌群長度狀態判讀</h3>
             <div id="muscleGrid" class="muscle-grid"></div>
 
-            <h3 class="section-subtitle">即時生物力學量化數據</h3>
+            <h3 class="section-subtitle">生物力學量化數據</h3>
             <div id="metricsGrid" class="metrics-grid"></div>
           </div>
         </div>
@@ -176,6 +258,6 @@
     </p>
   </footer>
 
-  <script type="module" src="./js/app.js"></script>
+  <script type="module" src="./js/app.js?v=4"></script>
 </body>
 </html>
