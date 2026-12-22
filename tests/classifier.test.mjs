@@ -16,7 +16,10 @@ import {
   LANDMARK,
   HEEL_TOE_ANATOMICAL_OFFSET_DEG,
   ANKLE_TOE_OFFSET_DEG,
+  unpadLandmarks,
+  cropPaddedMask,
   suggestAutoRotationDeg,
+  FacingDirectionStabilizer,
   selectProfileSide,
   refineDistalLandmarks,
   StabilityCaptureTracker,
@@ -709,6 +712,81 @@ export function runAllTests() {
       const vp = imageToViewport(pt, focused);
       assert(vp.x > 0.05 && vp.x < 0.95 && vp.y > 0.05 && vp.y < 0.95, '自動聚焦裁切掉受測者節點');
     }
+  });
+
+  // 19. v6 新增：面向遲滯防抖動器（杜絕朝左／朝右來回跳動）
+  test('v6 面向防抖動器：短暫反向雜訊不跳動，連續 6 幀明確反轉才切換方向', () => {
+    const stab = new FacingDirectionStabilizer({ minFlipFrames: 6, minFlipConfidence: 1.2 });
+    assert(stab.update(1, 2.5) === 1, '初始應鎖定朝右 (+1)');
+    // 連續 4 幀偶發反向雜訊 -> 應維持 +1 不閃跳
+    for (let i = 0; i < 4; i++) {
+      assert(stab.update(-1, 2.0) === 1, '短暫雜訊不應翻轉方向');
+    }
+    // 回到正向一次 -> 計數歸零
+    assert(stab.update(1, 2.0) === 1);
+    // 連續 6 幀明確朝左 -> 第 6 幀才正式切換為 -1
+    for (let i = 0; i < 5; i++) {
+      assert(stab.update(-1, 2.5) === 1, '尚未滿 6 幀不應提前切換');
+    }
+    assert(stab.update(-1, 2.5) === -1, '連續滿 6 幀明確反轉應切換為朝左 (-1)');
+  });
+
+  // 20. v6 新增：腳尖浮空背景遮罩回吸校準（直接防範腳尖飄到右側空氣中）
+  test('v6 腳尖前景回吸校準：浮在右側空氣中的腳尖自動收回貼緊腳掌前景邊界', () => {
+    const c = CANONICAL_CASES[0];
+    const { landmarks } = buildSyntheticPose({ ...c, facingDir: 1, aspectRatio: 16 / 9 });
+    const ank = landmarks[LANDMARK.LEFT_ANKLE];
+    // 建立合成遮罩：僅在 x <= ank.x + 0.04 區域有腳掌前景，其右側全為背景空氣 (0)
+    const mw = 100;
+    const mh = 80;
+    const maskData = new Float32Array(mw * mh);
+    const footRightEdgeX = ank.x + 0.04;
+    for (let y = 0; y < mh; y++) {
+      const ny = y / (mh - 1);
+      for (let x = 0; x < mw; x++) {
+        const nx = x / (mw - 1);
+        if (nx >= ank.x - 0.15 && nx <= footRightEdgeX && ny >= ank.y - 0.18 && ny <= ank.y + 0.06) {
+          maskData[y * mw + x] = 0.95;
+        }
+      }
+    }
+
+    // 故意讓腳尖飄到右側空氣中（footRightEdgeX + 0.09）
+    landmarks[LANDMARK.LEFT_FOOT_INDEX] = {
+      x: footRightEdgeX + 0.09,
+      y: ank.y - 0.08,
+      visibility: 0.9,
+    };
+
+    const rawProfile = selectProfileSide(landmarks);
+    const refined = refineDistalLandmarks(landmarks, rawProfile, {
+      maskData,
+      maskWidth: mw,
+      maskHeight: mh,
+      aspectRatio: 16 / 9,
+    });
+
+    assert(
+      refined.joints.footIndex.x <= footRightEdgeX + 0.015,
+      `回吸後腳尖 x(${refined.joints.footIndex.x.toFixed(3)}) 應貼回真實腳掌邊界 (${footRightEdgeX.toFixed(3)}) 附近`
+    );
+  });
+
+  // 21. v6 新增：10% 補白緩衝畫布座標與遮罩精準還原
+  test('v6 10% 緩衝畫布座標與遮罩還原：原圖關鍵點與裁切遮罩誤差 < 1e-6', () => {
+    const padInfo = { padX: 100, padY: 50, origW: 1000, origH: 500, paddedW: 1200, paddedH: 600 };
+    // 原圖中心 (0.5, 0.5) 在補白畫布中亦為 (600/1200, 300/600) = (0.5, 0.5)
+    // 原圖右下角 (0.9, 0.8) 在補白畫布中為 ((100+900)/1200, (50+400)/600) = (1000/1200, 450/600)
+    const padded = [{ x: 1000 / 1200, y: 450 / 600, z: 0, visibility: 1 }];
+    const restored = unpadLandmarks(padded, padInfo);
+    assert(
+      Math.abs(restored[0].x - 0.9) < 1e-6 && Math.abs(restored[0].y - 0.8) < 1e-6,
+      '補白關鍵點還原誤差過大'
+    );
+
+    const mockMask = new Float32Array(120 * 60).fill(0.8);
+    const cropped = cropPaddedMask(mockMask, 120, 60, padInfo);
+    assert(cropped.width === 100 && cropped.height === 50, '補白遮罩裁切尺寸不符');
   });
 
   const passedCount = results.filter((r) => r.passed).length;

@@ -1,18 +1,18 @@
 /**
- * 坐姿體前屈（Type A–H）核心生物力學特徵提取與分類引擎（v4）
+ * 坐姿體前屈（Type A–H）核心生物力學特徵提取與分類引擎（v6）
  * 純函式設計，100% 於手機瀏覽器本機運算，零網路請求。
  *
- * v4 更新重點：
- * 1. 新增 suggestAutoRotationDeg()：偵測旋轉 ±90° 照片並算出精準轉正方向（讓肩朝上、雙腿水平）。
- * 2. 新增 refineDistalLandmarks()：針對指尖內縮（跑到前臂/手肘）與踝／腳尖縮短進行解剖＋遮罩邊界校準。
- * 3. 新增 StabilityCaptureTracker：即時鏡頭畫面穩定約 1.2 秒自動觸發拍照。
- * 4. 維持精簡 9 點（肩、髖、踝、腳尖、指尖 ＋ 背部 4 點）、完全忽略膝蓋伸直與朝左／朝右雙向分辨。
+ * v6 更新重點：
+ * 1. 多特徵加權面向判斷（雙腿＋手臂＋鼻耳＋足部）＋ FacingDirectionStabilizer 遲滯防抖動，徹底消除「朝左／朝右」來回跳動。
+ * 2. 移除會把腳尖推飛到空氣中的過度外推，改為「遮罩前景回吸（Snap-to-Foreground）」與人體合理足長範圍校準。
+ * 3. 新增 unpadLandmarks() 與 cropPaddedMask()，支援橫向大畫面靜態偵測前自動加 10% 緩衝邊距，提升邊緣腳尖／指尖精準度。
  */
 
 import { TYPE_ORDER, TYPES_DATA } from './types-data.js';
 import { sampleMaskBilinear } from './contour.js';
 
 export const LANDMARK = {
+  NOSE: 0,
   LEFT_EAR: 7,
   RIGHT_EAR: 8,
   LEFT_SHOULDER: 11,
@@ -56,12 +56,6 @@ function angleBetweenDeg(ax, ay, bx, by) {
   return Math.acos(cos) * RAD_TO_DEG;
 }
 
-/**
- * 計算從向量 A 旋轉到向量 B 的有號前屈轉角（病患局部座標：+X 朝腳尖，+Y 朝上）
- * 正值 = 向前圓弧彎曲（flexion）
- * 零值 = 平直（flat）
- * 負值 = 向內凹陷前凸（lordosis, Type H）
- */
 export function signedFlexionTurnDeg(ax, ay, bx, by) {
   const la = Math.hypot(ax, ay);
   const lb = Math.hypot(bx, by);
@@ -72,8 +66,50 @@ export function signedFlexionTurnDeg(ax, ay, bx, by) {
 }
 
 /**
+ * 將補白緩衝畫布上偵測到的歸一化關鍵點座標精準還原至原圖座標系 (0..1)
+ */
+export function unpadLandmarks(landmarks, padInfo) {
+  if (!Array.isArray(landmarks) || !padInfo) return landmarks;
+  const { padX, padY, origW, origH, paddedW, paddedH } = padInfo;
+  if (!origW || !origH || !paddedW || !paddedH) return landmarks;
+
+  return landmarks.map((lm) => ({
+    ...lm,
+    x: clamp((lm.x * paddedW - padX) / origW, 0.002, 0.998),
+    y: clamp((lm.y * paddedH - padY) / origH, 0.002, 0.998),
+  }));
+}
+
+/**
+ * 將補白緩衝畫布上產出的人物遮罩裁切回與原圖等比例對齊之遮罩陣列
+ */
+export function cropPaddedMask(maskData, maskW, maskH, padInfo) {
+  if (!maskData || !padInfo || maskW < 4 || maskH < 4) {
+    return { data: maskData, width: maskW, height: maskH };
+  }
+  const { padX, padY, origW, origH, paddedW, paddedH } = padInfo;
+  if (!origW || !origH || !paddedW || !paddedH) {
+    return { data: maskData, width: maskW, height: maskH };
+  }
+
+  const x0 = Math.max(0, Math.round((padX / paddedW) * maskW));
+  const y0 = Math.max(0, Math.round((padY / paddedH) * maskH));
+  const outW = Math.max(4, Math.min(maskW - x0, Math.round((origW / paddedW) * maskW)));
+  const outH = Math.max(4, Math.min(maskH - y0, Math.round((origH / paddedH) * maskH)));
+
+  const out = new Float32Array(outW * outH);
+  for (let y = 0; y < outH; y++) {
+    const srcRow = (y0 + y) * maskW + x0;
+    const dstRow = y * outW;
+    for (let x = 0; x < outW; x++) {
+      out[dstRow + x] = maskData[srcRow + x];
+    }
+  }
+  return { data: out, width: outW, height: outH };
+}
+
+/**
  * 判斷匯入照片是否旋轉了 ±90°（雙腿垂直），並回傳建議的順時針旋轉角度（0 / 90 / 270）
- * 旋轉後保證肩部在雙腿上方、地板在下方、雙腿呈水平長坐方向。
  */
 export function suggestAutoRotationDeg(joints, aspectRatio = 1) {
   if (!joints?.hip || !joints?.ankle || !joints?.shoulder) return 0;
@@ -85,11 +121,111 @@ export function suggestAutoRotationDeg(joints, aspectRatio = 1) {
   const angleFromHorizontalDeg = Math.atan2(Math.abs(legDy), Math.abs(legDx)) * RAD_TO_DEG;
   if (angleFromHorizontalDeg <= 50) return 0;
 
-  // 雙腿呈垂直方向，依肩相對於髖的水平方向決定轉 90°（順時針）或 270°（逆時針 90°）
-  // 旋轉 +90°（順時針）後，新肩 y 相對於髖為 +(shoulder.x - hip.x)；要讓肩在上方（y 較小）：
-  // 若肩目前在髖左側（trunkDx < 0）-> 順時針 90°；若肩在髖右側（trunkDx > 0）-> 逆時針 90°（即 270°）
   const trunkDx = (joints.shoulder.x - joints.hip.x) * aspectRatio;
   return trunkDx >= 0 ? 270 : 90;
+}
+
+/**
+ * 四特徵加權投票判斷受測者面向（+1 朝右，-1 朝左），並回傳信心強度
+ */
+export function computeFacingVote(landmarks, joints) {
+  let score = 0;
+
+  // 1. 雙腿方向（髖 → 踝，最具決定性）
+  if (joints.ankle && joints.hip) {
+    const dxLeg = joints.ankle.x - joints.hip.x;
+    if (Math.abs(dxLeg) > 0.03) {
+      score += Math.sign(dxLeg) * Math.min(3.2, Math.abs(dxLeg) * 14);
+    }
+  }
+
+  // 2. 手臂前伸方向（肩 → 手腕/指尖）
+  const handRef = joints.index || joints.wrist;
+  if (handRef && joints.shoulder) {
+    const dxArm = handRef.x - joints.shoulder.x;
+    if (Math.abs(dxArm) > 0.03) {
+      score += Math.sign(dxArm) * Math.min(2.2, Math.abs(dxArm) * 10);
+    }
+  }
+
+  // 3. 臉部朝向（耳 → 鼻）
+  const nose = landmarks?.[LANDMARK.NOSE];
+  if (nose && joints.ear && (nose.visibility ?? 1) >= 0.35 && (joints.ear.visibility ?? 1) >= 0.35) {
+    const dxFace = nose.x - joints.ear.x;
+    if (Math.abs(dxFace) > 0.012) {
+      score += Math.sign(dxFace) * 1.8;
+    }
+  }
+
+  // 4. 足部朝向（足跟 → 腳尖）
+  if (
+    joints.footIndex &&
+    joints.heel &&
+    (joints.footIndex.visibility ?? 1) >= 0.35 &&
+    (joints.heel.visibility ?? 1) >= 0.35
+  ) {
+    const dxFoot = joints.footIndex.x - joints.heel.x;
+    if (Math.abs(dxFoot) > 0.012) {
+      score += Math.sign(dxFoot) * 1.2;
+    }
+  }
+
+  return {
+    facingDir: score >= 0 ? 1 : -1,
+    confidence: Math.abs(score),
+  };
+}
+
+/**
+ * 即時鏡頭面向遲滯防抖動器（需連續多幀明確反轉才切換朝左／朝右，杜絕閃跳）
+ */
+export class FacingDirectionStabilizer {
+  constructor({ minFlipFrames = 6, minFlipConfidence = 1.2 } = {}) {
+    this.minFlipFrames = minFlipFrames;
+    this.minFlipConfidence = minFlipConfidence;
+    this.lockedDir = null;
+    this.pendingDir = null;
+    this.pendingCount = 0;
+  }
+
+  reset() {
+    this.lockedDir = null;
+    this.pendingDir = null;
+    this.pendingCount = 0;
+  }
+
+  update(rawDir, confidence = 2.0) {
+    const dir = rawDir >= 0 ? 1 : -1;
+    if (this.lockedDir === null) {
+      this.lockedDir = dir;
+      this.pendingDir = null;
+      this.pendingCount = 0;
+      return this.lockedDir;
+    }
+
+    if (dir === this.lockedDir) {
+      this.pendingDir = null;
+      this.pendingCount = 0;
+      return this.lockedDir;
+    }
+
+    // 只有當反方向具足夠信心且連續達 minFlipFrames 幀時才切換
+    if (confidence >= this.minFlipConfidence) {
+      if (this.pendingDir === dir) {
+        this.pendingCount++;
+      } else {
+        this.pendingDir = dir;
+        this.pendingCount = 1;
+      }
+      if (this.pendingCount >= this.minFlipFrames) {
+        this.lockedDir = dir;
+        this.pendingDir = null;
+        this.pendingCount = 0;
+      }
+    }
+
+    return this.lockedDir;
+  }
 }
 
 /**
@@ -122,6 +258,7 @@ export function selectProfileSide(landmarks) {
   const pick = (lIdx, rIdx) => landmarks[side === 'left' ? lIdx : rIdx];
 
   const joints = {
+    nose: landmarks[LANDMARK.NOSE],
     ear: pick(LANDMARK.LEFT_EAR, LANDMARK.RIGHT_EAR),
     shoulder: pick(LANDMARK.LEFT_SHOULDER, LANDMARK.RIGHT_SHOULDER),
     elbow: pick(LANDMARK.LEFT_ELBOW, LANDMARK.RIGHT_ELBOW),
@@ -140,13 +277,12 @@ export function selectProfileSide(landmarks) {
     (j) => !j || j.x < 0.01 || j.x > 0.99 || j.y < 0.01 || j.y > 0.99
   );
 
-  const dxFoot = joints.ankle.x - joints.hip.x;
-  const dxToe = joints.footIndex.x - joints.hip.x;
-  const facingDir = (Math.abs(dxFoot) > 0.04 ? dxFoot : dxToe) >= 0 ? 1 : -1;
+  const vote = computeFacingVote(landmarks, joints);
 
   return {
     side,
-    facingDir,
+    facingDir: vote.facingDir,
+    facingConfidence: vote.confidence,
     joints,
     minVisibility,
     outOfFrame,
@@ -154,10 +290,29 @@ export function selectProfileSide(landmarks) {
 }
 
 /**
- * 末端關節解剖防內縮與遮罩邊界校準（解決指尖縮到前臂、踝縮到小腿肚、腳尖回縮問題）
- * @param {Array} landmarks - MediaPipe 33 關鍵點
- * @param {object} profile - selectProfileSide() 回傳物件
- * @param {object} [options] - { maskData, maskWidth, maskHeight, aspectRatio }
+ * 遮罩前景回吸：若末端點落在背景空白空氣中（maskProb < 0.38），沿點→參考關節方向收回貼緊真實前景輪廓
+ */
+function snapPointIntoForeground(pt, anchorPt, maskData, maskW, maskH) {
+  if (!pt || !anchorPt || !maskData || maskW < 8 || maskH < 8) return pt;
+  const prob0 = sampleMaskBilinear(maskData, maskW, maskH, pt.x, pt.y);
+  if (prob0 >= 0.38) return pt;
+
+  // 沿 pt -> anchorPt 尋找第一個真實前景邊界點
+  const steps = 24;
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const tx = pt.x + (anchorPt.x - pt.x) * t;
+    const ty = pt.y + (anchorPt.y - pt.y) * t;
+    const p = sampleMaskBilinear(maskData, maskW, maskH, tx, ty);
+    if (p >= 0.46) {
+      return { ...pt, x: clamp(tx, 0.005, 0.995), y: clamp(ty, 0.005, 0.995) };
+    }
+  }
+  return pt;
+}
+
+/**
+ * 末端關節防內縮與前景回吸校準（v6：移除過度外推，確保腳尖貼緊真實腳掌不浮空）
  */
 export function refineDistalLandmarks(landmarks, profile, options = {}) {
   if (!profile?.joints || !Array.isArray(landmarks) || landmarks.length < 33) {
@@ -176,7 +331,7 @@ export function refineDistalLandmarks(landmarks, profile, options = {}) {
   const shIso = toIso(shoulder);
   const hipIso = toIso(hip);
 
-  // 1. 指尖防內縮校準：結合左右手可見度、食指/小指與手肘→手腕延長線，絕不讓指尖落在手腕後方
+  // 1. 指尖防內縮校準（絕不落在手腕後方；若落於背景空氣則回吸至手部前景）
   const armCandidates = [];
   const collectArm = (eIdx, wIdx, iIdx, pIdx) => {
     const e = landmarks[eIdx];
@@ -186,35 +341,30 @@ export function refineDistalLandmarks(landmarks, profile, options = {}) {
     if (!w || (w.visibility ?? 1) < 0.3) return;
 
     const wIso = toIso(w);
-    const wReach = (wIso.x - shIso.x) * facingDir;
     const armDistW = Math.hypot(wIso.x - shIso.x, wIso.y - shIso.y);
 
-    // 候選 A：前臂延伸估算指尖（手腕沿手肘→手腕方向外推 32%）
     let extTip = null;
     if (e && (e.visibility ?? 1) >= 0.3) {
       const eIso = toIso(e);
       const foreLen = Math.hypot(wIso.x - eIso.x, wIso.y - eIso.y);
       if (foreLen > 0.03) {
-        const dx = w.x - e.x;
-        const dy = w.y - e.y;
         extTip = {
-          x: clamp(w.x + 0.32 * dx, 0.01, 0.99),
-          y: clamp(w.y + 0.32 * dy, 0.01, 0.99),
+          x: clamp(w.x + 0.30 * (w.x - e.x), 0.01, 0.99),
+          y: clamp(w.y + 0.30 * (w.y - e.y), 0.01, 0.99),
           visibility: w.visibility ?? 0.9,
         };
       }
     }
 
-    // 候選 B：MediaPipe 食指 / 小指（僅在未內縮至手腕後方時採用）
     for (const tip of [ind, pnk]) {
       if (!tip || (tip.visibility ?? 1) < 0.35) continue;
       const tIso = toIso(tip);
       const tDistFromSh = Math.hypot(tIso.x - shIso.x, tIso.y - shIso.y);
       const tDistFromW = Math.hypot(tIso.x - wIso.x, tIso.y - wIso.y);
-      // 合法指尖必須比手腕更遠離肩膀，且距離手腕不超過合理手掌長度
       if (tDistFromSh >= armDistW * 0.97 && tDistFromW <= Math.max(0.18, armDistW * 0.45)) {
         armCandidates.push({
           pt: { ...tip },
+          wrist: w,
           score: (tIso.x - shIso.x) * facingDir + tDistFromSh * 0.35,
         });
       }
@@ -224,12 +374,8 @@ export function refineDistalLandmarks(landmarks, profile, options = {}) {
       const exIso = toIso(extTip);
       armCandidates.push({
         pt: extTip,
+        wrist: w,
         score: (exIso.x - shIso.x) * facingDir + Math.hypot(exIso.x - shIso.x, exIso.y - shIso.y) * 0.35,
-      });
-    } else if (wReach > 0) {
-      armCandidates.push({
-        pt: { ...w },
-        score: wReach,
       });
     }
   };
@@ -239,10 +385,11 @@ export function refineDistalLandmarks(landmarks, profile, options = {}) {
 
   if (armCandidates.length > 0) {
     armCandidates.sort((a, b) => b.score - a.score);
-    joints.index = armCandidates[0].pt;
+    const chosen = armCandidates[0];
+    joints.index = snapPointIntoForeground(chosen.pt, chosen.wrist, maskData, maskWidth, maskHeight);
   }
 
-  // 2. 雙側踝／腳尖交叉擇優（避免單側花紋褲子造成腳踝嚴重縮回小腿中段）
+  // 2. 雙側踝／腳尖交叉擇優（取較完整延伸且高度一致側，但絕不盲目外推超過真實腳掌）
   const lAnk = landmarks[LANDMARK.LEFT_ANKLE];
   const rAnk = landmarks[LANDMARK.RIGHT_ANKLE];
   const lToe = landmarks[LANDMARK.LEFT_FOOT_INDEX];
@@ -251,96 +398,60 @@ export function refineDistalLandmarks(landmarks, profile, options = {}) {
   const rHeel = landmarks[LANDMARK.RIGHT_HEEL];
 
   const legSpan = (ank) => (ank ? (toIso(ank).x - hipIso.x) * facingDir : -Infinity);
-  const lSpan = lAnk && (lAnk.visibility ?? 1) >= 0.4 ? legSpan(lAnk) : -Infinity;
-  const rSpan = rAnk && (rAnk.visibility ?? 1) >= 0.4 ? legSpan(rAnk) : -Infinity;
+  const lSpan = lAnk && (lAnk.visibility ?? 1) >= 0.45 ? legSpan(lAnk) : -Infinity;
+  const rSpan = rAnk && (rAnk.visibility ?? 1) >= 0.45 ? legSpan(rAnk) : -Infinity;
 
-  // 若另一側腳踝更完整延伸且高度相近（未抬腳），採用更遠端合理的腳踝與足部組合
   if (
     lAnk &&
     rAnk &&
     Math.abs(lAnk.y - rAnk.y) < 0.08 &&
-    Math.abs(lSpan - rSpan) > 0.04
+    Math.abs(lSpan - rSpan) > 0.05
   ) {
-    if (lSpan > rSpan && lToe && (lToe.visibility ?? 1) >= 0.35) {
+    if (lSpan > rSpan && lToe && (lToe.visibility ?? 1) >= 0.4) {
       joints.ankle = { ...lAnk };
       joints.footIndex = { ...lToe };
       if (lHeel) joints.heel = { ...lHeel };
-    } else if (rSpan > lSpan && rToe && (rToe.visibility ?? 1) >= 0.35) {
+    } else if (rSpan > lSpan && rToe && (rToe.visibility ?? 1) >= 0.4) {
       joints.ankle = { ...rAnk };
       joints.footIndex = { ...rToe };
       if (rHeel) joints.heel = { ...rHeel };
     }
   }
 
-  // 3. 若有水平人物遮罩，檢查踝關節是否異常縮回小腿肚（僅在腿呈水平時執行安全外推）
-  if (maskData && maskWidth >= 8 && maskHeight >= 8 && joints.ankle && joints.footIndex) {
-    const ankIso = toIso(joints.ankle);
-    const legDx = (ankIso.x - hipIso.x) * facingDir;
-    const legDy = ankIso.y - hipIso.y;
-    const legLen = Math.hypot(legDx, legDy);
-    const isHoriz = legLen > 0.08 && Math.abs(Math.atan2(legDy, legDx) * RAD_TO_DEG) <= 28;
-
-    if (isHoriz) {
-      // 沿髖→踝方向往腳底外側掃描遮罩，尋找真實足底邊界
-      const ux = (ankIso.x - hipIso.x) / legLen;
-      const uy = (ankIso.y - hipIso.y) / legLen;
-      let lastInsideDist = 0;
-      let consecutiveOut = 0;
-      const maxExtend = legLen * 0.45;
-      const steps = 28;
-
-      for (let s = 1; s <= steps; s++) {
-        const d = (s / steps) * maxExtend;
-        const px = (ankIso.x + d * ux) / aspectRatio;
-        const py = ankIso.y + d * uy;
-        const prob = sampleMaskBilinear(maskData, maskWidth, maskHeight, px, py);
-        if (prob >= 0.45) {
-          lastInsideDist = d;
-          consecutiveOut = 0;
-        } else {
-          consecutiveOut++;
-          if (consecutiveOut >= 2) break;
-        }
-      }
-
-      // 若真實腳底在踝關節外側超過腿長 15%（代表踝關節明顯縮在小腿上），溫和校正前移
-      const footThicknessReserve = legLen * 0.07;
-      if (lastInsideDist > legLen * 0.16) {
-        const shift = Math.min(lastInsideDist - footThicknessReserve, legLen * 0.25);
-        if (shift > 0.01) {
-          const dNormX = (shift * ux) / aspectRatio;
-          const dNormY = shift * uy;
-          joints.ankle = {
-            ...joints.ankle,
-            x: clamp(joints.ankle.x + dNormX, 0.01, 0.99),
-            y: clamp(joints.ankle.y + dNormY, 0.01, 0.99),
-          };
-          joints.footIndex = {
-            ...joints.footIndex,
-            x: clamp(joints.footIndex.x + dNormX, 0.01, 0.99),
-            y: clamp(joints.footIndex.y + dNormY, 0.01, 0.99),
-          };
-          if (joints.heel) {
-            joints.heel = {
-              ...joints.heel,
-              x: clamp(joints.heel.x + dNormX, 0.01, 0.99),
-              y: clamp(joints.heel.y + dNormY, 0.01, 0.99),
-            };
-          }
-        }
-      }
-    }
-  }
-
-  // 4. 腳尖防內縮檢查：若腳尖落在腳踝後方或與腳踝重疊，推至腳踝正上方合理位置
+  // 3. 腳尖前景回吸＋合理足長範圍限制（徹底解決腳尖飄到右側空氣中的 Bug）
   if (joints.ankle && joints.footIndex) {
+    // 步驟 A：若腳尖浮在背景空氣中，沿腳尖→腳踝方向回吸貼緊真實腳尖邊緣
+    joints.footIndex = snapPointIntoForeground(
+      joints.footIndex,
+      joints.ankle,
+      maskData,
+      maskWidth,
+      maskHeight
+    );
+
     const aIso = toIso(joints.ankle);
     const fIso = toIso(joints.footIndex);
     const legLen = Math.hypot(aIso.x - hipIso.x, aIso.y - hipIso.y) || 0.3;
-    const footDist = Math.hypot(fIso.x - aIso.x, fIso.y - aIso.y);
-    const footBackward = (fIso.x - aIso.x) * facingDir < -legLen * 0.06;
+    const footDx = fIso.x - aIso.x;
+    const footDy = fIso.y - aIso.y;
+    const footDist = Math.hypot(footDx, footDy);
 
-    if (footDist < legLen * 0.04 || footBackward) {
+    // 步驟 B：限制腳尖距腳踝不超過合理人體足長（最大 legLen * 0.35）
+    const maxFootLen = legLen * 0.35;
+    if (footDist > maxFootLen) {
+      const ratio = maxFootLen / footDist;
+      joints.footIndex = {
+        ...joints.footIndex,
+        x: clamp(joints.ankle.x + (footDx * ratio) / aspectRatio, 0.01, 0.99),
+        y: clamp(joints.ankle.y + footDy * ratio, 0.01, 0.99),
+      };
+    }
+
+    // 步驟 C：防內縮檢查（若腳尖異常落在腳踝後方或幾乎重疊，放回腳踝前上方合理位置）
+    const fIso2 = toIso(joints.footIndex);
+    const dist2 = Math.hypot(fIso2.x - aIso.x, fIso2.y - aIso.y);
+    const footBackward = (fIso2.x - aIso.x) * facingDir < -legLen * 0.06;
+    if (dist2 < legLen * 0.04 || footBackward) {
       joints.footIndex = {
         ...joints.footIndex,
         x: clamp(joints.ankle.x + (facingDir * legLen * 0.04) / aspectRatio, 0.01, 0.99),
@@ -355,10 +466,6 @@ export function refineDistalLandmarks(landmarks, profile, options = {}) {
   };
 }
 
-/**
- * 畫面穩定度自動拍照追蹤器（步驟 ① 專用）
- * 當受測者完整入鏡、雙腿水平且關鍵關節連續穩定達 holdMs（預設 1200ms），自動觸發拍照。
- */
 export class StabilityCaptureTracker {
   constructor({ holdMs = 1200, maxJitter = 0.018 } = {}) {
     this.holdMs = holdMs;
@@ -374,10 +481,6 @@ export class StabilityCaptureTracker {
     this.captured = false;
   }
 
-  /**
-   * @param {{ joints: object, valid: boolean, nowMs: number }} input
-   * @returns {{ progress: number, shouldCapture: boolean, jitter: number }}
-   */
   update({ joints, valid, nowMs }) {
     if (!valid || !joints?.shoulder || !joints?.hip || !joints?.ankle || !joints?.footIndex) {
       this.anchorPoints = null;
@@ -400,13 +503,11 @@ export class StabilityCaptureTracker {
     const avgJitter = sumDist / curr.length;
 
     if (avgJitter > this.maxJitter) {
-      // 畫面仍有明顯晃動，重設穩定基準點
       this.anchorPoints = curr.map((p) => ({ x: p.x, y: p.y }));
       this.stableStartMs = nowMs;
       return { progress: 0, shouldCapture: false, jitter: avgJitter };
     }
 
-    // 緩慢滑動基準點以允許極微小呼吸起伏
     for (let i = 0; i < curr.length; i++) {
       this.anchorPoints[i].x = this.anchorPoints[i].x * 0.85 + curr[i].x * 0.15;
       this.anchorPoints[i].y = this.anchorPoints[i].y * 0.85 + curr[i].y * 0.15;
@@ -433,9 +534,6 @@ function normalizeTrunkPoints(pts) {
   return { p0, p1, p2, p3 };
 }
 
-/**
- * 提取六項標準化生物力學指標（完全忽略膝關節是否伸直）
- */
 export function extractBiomechanicalMetrics({
   joints,
   facingDir,
@@ -514,8 +612,8 @@ export function extractBiomechanicalMetrics({
   let handTip = indexFinger;
   if (!handTip && wrist && elbow) {
     handTip = {
-      x: wrist.x + 0.32 * (wrist.x - elbow.x),
-      y: wrist.y + 0.32 * (wrist.y - elbow.y),
+      x: wrist.x + 0.30 * (wrist.x - elbow.x),
+      y: wrist.y + 0.30 * (wrist.y - elbow.y),
     };
   } else if (!handTip && wrist) {
     handTip = wrist;

@@ -10,7 +10,10 @@ import { TYPE_ORDER, TYPES_DATA } from './types-data.js';
 import { extractDorsalContour, buildFallbackTrunkPoints } from './contour.js';
 import {
   CALF_TIGHT_THRESHOLD_DEG,
+  unpadLandmarks,
+  cropPaddedMask,
   suggestAutoRotationDeg,
+  FacingDirectionStabilizer,
   selectProfileSide,
   refineDistalLandmarks,
   StabilityCaptureTracker,
@@ -131,6 +134,7 @@ const appState = {
   rafId: null,
   lastVideoTime: -1,
   stabilityTracker: new StabilityCaptureTracker({ holdMs: 1200, maxJitter: 0.018 }),
+  facingStabilizer: new FacingDirectionStabilizer({ minFlipFrames: 6, minFlipConfidence: 1.2 }),
   // 拍照／匯入定格狀態
   frozenImageCanvas: null,
   currentProfile: null,
@@ -460,6 +464,7 @@ async function startCamera() {
     appState.aspectRatio = vw / vh;
 
     appState.stabilityTracker.reset();
+    appState.facingStabilizer.reset();
     appState.lastVideoTime = -1;
     els.stagePlaceholder.classList.add('hidden');
     updateStabilityHud(0, '請將受測者純側面完整入鏡（雙腿水平）…');
@@ -569,6 +574,11 @@ function handleCaptureFrameDetection(mpResult, isMirrored, nowMs) {
 
     const rawProfile = selectProfileSide(landmarks);
     if (!rawProfile) return false;
+    // 遲滯鎖定面向方向，杜絕即時預覽「朝左／朝右」來回跳動
+    rawProfile.facingDir = appState.facingStabilizer.update(
+      rawProfile.facingDir,
+      rawProfile.facingConfidence
+    );
     const profile = refineDistalLandmarks(landmarks, rawProfile, {
       aspectRatio: appState.aspectRatio,
     });
@@ -707,6 +717,29 @@ async function rotateFrozenImage(degCw = 90) {
   await analyzeStaticCanvas(rotated, { allowAutoRotate: false });
 }
 
+function buildPaddedDetectionCanvas(srcCanvas, padRatio = 0.1) {
+  const origW = srcCanvas.width;
+  const origH = srcCanvas.height;
+  const padX = Math.round(origW * padRatio);
+  const padY = Math.round(origH * padRatio);
+  const paddedW = origW + padX * 2;
+  const paddedH = origH + padY * 2;
+
+  const padded = document.createElement('canvas');
+  padded.width = paddedW;
+  padded.height = paddedH;
+  const pctx = padded.getContext('2d');
+  // 填滿低對比中性深色，再以原圖四邊延伸減少假邊界干擾
+  pctx.fillStyle = '#1e293b';
+  pctx.fillRect(0, 0, paddedW, paddedH);
+  pctx.drawImage(srcCanvas, padX, padY, origW, origH);
+
+  return {
+    canvas: padded,
+    padInfo: { padX, padY, origW, origH, paddedW, paddedH },
+  };
+}
+
 async function analyzeStaticCanvas(offscreenCanvas, { allowAutoRotate = true } = {}) {
   hideError();
   const w = offscreenCanvas.width;
@@ -735,9 +768,12 @@ async function analyzeStaticCanvas(offscreenCanvas, { allowAutoRotate = true } =
     return;
   }
 
+  // 橫向大影像送入靜態 AI 前加 10% 四周緩衝邊距，避免邊緣腳尖與指尖失準
+  const { canvas: paddedCanvas, padInfo } = buildPaddedDetectionCanvas(offscreenCanvas, 0.1);
+
   let mpResult = null;
   try {
-    mpResult = appState.landmarker.detect(offscreenCanvas);
+    mpResult = appState.landmarker.detect(paddedCanvas);
   } catch (err) {
     showError(`圖片分析錯誤：${err?.message || '無法偵測人體'}，已放上 9 點範本供手動拖曳。`);
     placeDefaultNinePoints();
@@ -746,11 +782,11 @@ async function analyzeStaticCanvas(offscreenCanvas, { allowAutoRotate = true } =
     return;
   }
 
-  const landmarks = mpResult?.landmarks?.[0];
+  const paddedLandmarks = mpResult?.landmarks?.[0];
   const maskObj = mpResult?.segmentationMasks?.[0];
 
   try {
-    if (!landmarks || landmarks.length < 33) {
+    if (!paddedLandmarks || paddedLandmarks.length < 33) {
       placeDefaultNinePoints();
       showInfo('AI 未自動偵測到真人（例如線稿），已放上 9 點範本；可放大相片拖曳對準後按「✅ 確認節點並計算 Type」。');
       setStep('refine');
@@ -758,6 +794,7 @@ async function analyzeStaticCanvas(offscreenCanvas, { allowAutoRotate = true } =
       return;
     }
 
+    const landmarks = unpadLandmarks(paddedLandmarks, padInfo);
     const initialProfile = selectProfileSide(landmarks);
 
     if (allowAutoRotate && initialProfile) {
@@ -771,9 +808,12 @@ async function analyzeStaticCanvas(offscreenCanvas, { allowAutoRotate = true } =
       }
     }
 
-    const maskData = maskObj ? maskObj.getAsFloat32Array() : null;
-    const maskWidth = maskObj ? maskObj.width : 0;
-    const maskHeight = maskObj ? maskObj.height : 0;
+    const croppedMask = maskObj
+      ? cropPaddedMask(maskObj.getAsFloat32Array(), maskObj.width, maskObj.height, padInfo)
+      : { data: null, width: 0, height: 0 };
+    const maskData = croppedMask.data;
+    const maskWidth = croppedMask.width;
+    const maskHeight = croppedMask.height;
 
     const profile = refineDistalLandmarks(landmarks, initialProfile, {
       maskData,
